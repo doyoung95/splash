@@ -554,9 +554,10 @@ renders an earlier turn's reasoning by default, Qwen3.6's only after the last
 user message (an agent's tool loop) or with `preserve_thinking`, so a reply
 that reasoned resumes there only when its reasoning is sent back and rendered.
 A next prompt that renders the reply otherwise, as one that leaves out its
-reasoning or a text the model generated as tokens the text does not encode to
-(`Any` `where` for `Anywhere`), resumes from the state before the generation
-prompt. A response cancelled, failed or ended by a `stop` sequence keeps the
+reasoning, resumes from the state before the generation prompt. So does one
+whose reply the model generated as tokens its text does not encode to (`Any`
+`where` for `Anywhere`), where the server's [prompt token cache](#status-readiness-and-metrics)
+no longer holds that reply. A response cancelled, failed or ended by a `stop` sequence keeps the
 state at the last boundary its generation crossed, which a next prompt that
 renders back the text up to it resumes from.
 
@@ -1319,7 +1320,10 @@ the history of requests of its own `cache_salt`.
 `/status.tokenizer_cache` reports its usage: `hits` and `misses` count the
 prompts long enough to look up (4,096 characters through their last message
 end) that found a cached prefix and that did not, and `evictions` the prefixes
-dropped to make room. It does not alter prompt text, token IDs or the GPU KV cache.
+dropped to make room. A chat reply that ends on its own joins its prompt there
+as the tokens the model generated: the next prompt that renders it back as the
+same text reads those tokens, though the text alone may encode to others. The
+cache alters no prompt text and not the GPU KV cache.
 
 ## Errors
 

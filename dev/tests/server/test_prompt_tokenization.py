@@ -20,7 +20,12 @@ from tokenizers import (
 )
 from transformers import PreTrainedTokenizerFast
 
-from dev.tests.server_fixtures import NATIVE_CONTEXT, HarnessTestCase
+from dev.tests.server_fixtures import (
+    NATIVE_CONTEXT,
+    FakeRuntime,
+    HarnessTestCase,
+    Plan,
+)
 from install.gguf import FLINT_PATTERNS, INKLING2_PATTERN, QWEN35_PATTERN
 from server import serve_options
 from server.chat_format import QWEN
@@ -784,6 +789,198 @@ class SaltedRequestTests(HarnessTestCase):
                 )
                 self.assertEqual(status, 400, payload)
                 self.assertIn("cache_salt must be a non-empty string", payload.decode())
+
+
+TAGS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
+QWEN4_TEMPLATE = QWEN38_TEMPLATE.with_name("qwen4_gguf.jinja")
+
+
+def spelled(t, text):
+    """Tokens of `text` the tokenizer does not encode it to: a character, or
+    one of Qwen's tags, each on its own."""
+    ids = []
+    while text:
+        piece = next((tag for tag in TAGS if text.startswith(tag)), text[0])
+        ids += t(piece, add_special_tokens=False)["input_ids"]
+        text = text[len(piece) :]
+    return ids
+
+
+class ReplyTokensTests(HarnessTestCase):
+    HEAD = "Release notes. " * 400
+    CALL = (
+        "<tool_call>\n<function=read>\n<parameter=path>\nHello.py\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+    TOOL = {
+        "name": "read",
+        "description": "Read a file",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    }
+
+    def setUp(self):
+        self.tokenizer = tokenizer()
+        self.tokenizer.backend_tokenizer.add_tokens(
+            [AddedToken(tag, normalized=False) for tag in TAGS]
+        )
+        self.tokenizer.chat_template = QWEN4_TEMPLATE.read_text()
+        self.end = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
+
+    def turns(self, path, reply, *, edit=None, salts=(None, None), **plan):
+        """The prompt tokens of a request the model answers with `reply`, and
+        of the next, which sends that answer back with a tool's result."""
+        runtime = FakeRuntime(Plan([reply], **plan))
+        app = self.harness(runtime, tokenizer=self.tokenizer, max_context=32768)
+        user = {"role": "user", "content": self.HEAD}
+        body = {"model": "test-model", "max_tokens": 2048}
+        items = [user]
+        if path == "/v1/chat/completions":
+            body["tools"] = [{"type": "function", "function": self.TOOL}]
+        elif path == "/v1/responses":
+            body = {"model": "test-model"}
+            body["tools"] = [{"type": "function", **self.TOOL}]
+        else:
+            schema = self.TOOL["parameters"]
+            tool = {key: self.TOOL[key] for key in ("name", "description")}
+            body["tools"] = [tool | {"input_schema": schema}]
+            body["thinking"] = {"type": "adaptive"}
+        body |= getattr(self, "extra", {})
+        field = "input" if path == "/v1/responses" else "messages"
+
+        def send(salt):
+            salted = {} if salt is None else {"cache_salt": salt}
+            sent = body | {field: items} | salted
+            status, _, payload = app.request("POST", path, sent)
+            self.assertEqual(status, 200, payload)
+            return json.loads(payload)
+
+        answer = send(salts[0])
+        if path == "/v1/chat/completions":
+            message = answer["choices"][0]["message"]
+            items.append(edit(message) if edit else message)
+            calls = message.get("tool_calls") or [{"id": "none"}]
+            result = {"role": "tool", "tool_call_id": calls[0]["id"]}
+            items.append(result | {"content": "ok"})
+        elif path == "/v1/responses":
+            items += answer["output"]
+            call = answer["output"][-1]["call_id"]
+            items.append(
+                {"type": "function_call_output", "call_id": call, "output": "ok"}
+            )
+        else:
+            items.append({"role": "assistant", "content": answer["content"]})
+            call = answer["content"][-1]["id"]
+            result = {"type": "tool_result", "tool_use_id": call, "content": "ok"}
+            items.append({"role": "user", "content": [result]})
+        send(salts[1])
+        self.cache = app.app.prompt_tokenizer
+        return [list(request.frame.prompt_tokens) for request in runtime.requests]
+
+    def canonical(self, tokens):
+        text = self.tokenizer.decode(tokens, clean_up_tokenization_spaces=False)
+        return self.tokenizer(text, add_special_tokens=False)["input_ids"]
+
+    def test_each_api_reads_a_returned_reply_as_the_tokens_the_model_wrote(self):
+        reply = spelled(self.tokenizer, "Hello world!</think>" + self.CALL)
+        self.assertNotEqual(self.canonical(reply), reply)
+        for path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
+            for stop in ([], [self.end]):
+                with self.subTest(path, stop=stop):
+                    first, second = self.turns(path, reply + stop)
+                    kept = first + reply + [self.end]
+                    self.assertEqual(second[: len(kept)], kept)
+                    # What follows encodes as it did.
+                    self.assertEqual(
+                        second[len(kept) :], self.canonical(second[len(kept) :])
+                    )
+                    self.assertEqual(
+                        self.tokenizer.decode(second),
+                        self.tokenizer.decode(self.canonical(second)),
+                    )
+                    # What /status shows of it.
+                    self.assertEqual(self.cache.stats()["reused_tokens"], len(kept))
+
+    def test_a_reply_not_returned_as_written_encodes_as_its_text(self):
+        chat = "/v1/chat/completions"
+        written = "Hello world!</think>Hello world!"
+
+        def changed(message):
+            return message | {"reasoning_content": "Hello world"}
+
+        def dropped(message):
+            return {k: v for k, v in message.items() if k != "reasoning_content"}
+
+        for name, text, options in (
+            ("changed", written, {"edit": changed}),
+            ("dropped", written, {"edit": dropped}),
+            ("trimmed", "\nHello world!</think>Hello", {}),
+            ("another salt", written, {"salts": ("a", "b")}),
+            ("salt, then none", written, {"salts": ("a", None)}),
+            ("cut", written, {"reason": "length"}),
+        ):
+            with self.subTest(name):
+                reply = spelled(self.tokenizer, text)
+                _, second = self.turns(chat, reply, **options)
+                self.assertEqual(second, self.canonical(second))
+
+    def test_a_reply_a_stop_sequence_ended_is_not_kept(self):
+        self.extra = {"stop": ["world"]}
+        reply = spelled(self.tokenizer, "Hello</think>Hello world!")
+        _, second = self.turns("/v1/chat/completions", reply)
+        self.assertEqual(second, self.canonical(second))
+
+    def test_a_reply_that_is_not_its_text_is_not_kept(self):
+        # A character's first byte alone, a stop token inside the reply, and
+        # another special token, which the client's text leaves out.
+        t = self.tokenizer
+        half = t("あ", add_special_tokens=False)["input_ids"][:1]
+        start = t.convert_tokens_to_ids("<|im_start|>")
+        hello = spelled(t, "Hello</think>")
+        for name, extra in (
+            ("half", half),
+            ("end", [self.end]),
+            ("special", [start]),
+        ):
+            with self.subTest(name):
+                reply = hello + extra + spelled(t, "Hello")
+                _, second = self.turns("/v1/chat/completions", reply)
+                self.assertEqual(second, self.canonical(second))
+
+    def test_a_tag_the_reply_spells_stays_text(self):
+        # The model wrote "<think>" as characters: kept so, and never as the
+        # tag's token, nor a tag's token as characters.
+        t = self.tokenizer
+        tag = [
+            i for c in "<think>" for i in t(c, add_special_tokens=False)["input_ids"]
+        ]
+        reply = spelled(t, "Hello ") + tag + spelled(t, " world</think>Hello")
+        first, second = self.turns("/v1/chat/completions", reply)
+        kept = first + reply + [self.end]
+        self.assertEqual(second[: len(kept)], kept)
+
+    def test_a_kept_reply_stays_within_the_budget(self):
+        cache = PromptTokenizer(self.tokenizer, QWEN.message_boundary, 4096, 1)
+        prompt = self.HEAD + "<|im_end|>\n<|im_start|>assistant\n<think>"
+        cache.encode(prompt)
+        start = cache.reply_start(prompt)
+        # The cached text itself: a waiting request holds no copy of it.
+        self.assertIs(start[0], next(iter(cache.entries))[1])
+        before = cache.stats()
+        text = "Hello world!" * 40000
+        ids = self.tokenizer(text, add_special_tokens=False)["input_ids"]
+        cache.keep_reply(0, start, ids, text)
+        self.assertEqual(cache.stats(), before)
+        cache.keep_reply(0, start, ids[:9], self.tokenizer.decode(ids[:9]))
+        self.assertGreater(cache.stats()["bytes"], before["bytes"])
+        self.assertEqual(cache.stats()["entries"], 1)
+        # Its prompt gone, there is nothing to extend.
+        self.assertIsNone(cache.reply_start(prompt))
+        cache.keep_reply(0, start, ids[:9], self.tokenizer.decode(ids[:9]))
+        self.assertEqual(cache.stats()["entries"], 1)
 
 
 class ServedLanesTests(HarnessTestCase):

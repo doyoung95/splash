@@ -221,6 +221,8 @@ class RenderedPrompt:
     # Whether the generation prompt opened the model's answer
     # (ChatFormat.answer_opening).
     answering: bool = False
+    # What its reply's tokens are cached after (PromptTokenizer.reply_start).
+    reply_start: tuple | None = None
 
 
 @dataclass(frozen=True)
@@ -1129,6 +1131,7 @@ class Frontend:
                 rendered, alias = self._apply_chat_template(messages, source, options)
             with self.latencies.measure("tokenization"):
                 tokens = self.prompt_tokenizer.encode(rendered, cache_salt)
+                reply_start = self.prompt_tokenizer.reply_start(rendered, cache_salt)
         except APIError:
             raise
         except Exception as error:
@@ -1220,6 +1223,8 @@ class Frontend:
             video_urls if decode_videos else [],
             video_positions if decode_videos else [],
             answering,
+            # An answer's opening was encoded apart from the rendered text.
+            None if answering else reply_start,
         )
 
     def _reasoning_off(self, prompt, body):
@@ -1464,6 +1469,15 @@ class Frontend:
             generation_prompt_tokens=rendered.generation_prompt_tokens,
             head_tokens=rendered.head_tokens,
             requested_max_new_tokens=requested,
+            keep_reply=(
+                partial(
+                    self.prompt_tokenizer.keep_reply,
+                    options.cache_salt,
+                    rendered.reply_start,
+                )
+                if rendered.reply_start
+                else None
+            ),
         )
 
     def _call_openings(self, policy, thinking):

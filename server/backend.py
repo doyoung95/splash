@@ -264,6 +264,9 @@ class Job:
     # The request's cache_salt hashed to 128 bits; zero without one.
     cache_salt: int = 0
     latency: RequestLatency | None = None
+    # Caches a chat reply's tokens for the next prompt, given them and their
+    # text (PromptTokenizer.keep_reply).
+    keep_reply: Callable[[list, str], None] | None = None
 
     @property
     def may_call_tools(self):
@@ -1832,6 +1835,13 @@ class NativeBackend:
                 # check, and its last mask may still be computing.
                 job.constraint.finish()
             state.streamer.end()
+            # Before the client hears of the end and can send its next turn.
+            if (
+                job.keep_reply is not None
+                and done.reason == wire.FinishReason.STOP
+                and state.streamer.stop_sequence is None
+            ):
+                job.keep_reply(state.streamer.token_ids, state.streamer.text)
             job.reasoning_tokens = state.streamer.count_reasoning_tokens(
                 job.chat_format, job.thinking, job.may_call_tools, job.answering
             )

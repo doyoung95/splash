@@ -3,6 +3,7 @@ the chat template wrote reads as a token the tokenizer adds, and bounded token
 reuse at literal chat-message and verified BPE boundaries."""
 
 import bisect
+import itertools
 import json
 import re
 import secrets
@@ -289,6 +290,7 @@ class PromptTokenizer:
         self.marker = marker
         self.max_context = max_context
         self.added = added_tokens(tokenizer)
+        self._added_text = {token: text for text, token in self.added.items()}
         backend = tokenizer.backend_tokenizer
         # Whether the tokenizer finds its added tokens as their literal text
         # alone. A normalized one, as add_tokens adds them, it finds in the
@@ -549,23 +551,84 @@ class PromptTokenizer:
                     char_ends.append(stop)
                     token_ends.append(len(tokens))
                     end = stop
-            # A cached prompt: its tokens, and where each of its messages
-            # and segments ends, in characters and in tokens.
-            entry = (array("I", tokens), char_ends, token_ends)
-            size = sys.getsizeof(prefix) + sys.getsizeof(entry)
-            size += sum(map(sys.getsizeof, entry))
             # Past the context the IDs of a long text may be its slices'
             # (_part_ids), which no later prompt may reuse.
-            exact = len(prefix) <= _BATCH_CHARS or len(tokens) <= self.max_context
-            if exact and size <= self.entries.budget_bytes:
-                with self.lock:
-                    # An extension replaces the prompt it extends, whose
-                    # message ends it holds; a branch keeps its own.
-                    if key is not None and prefix.startswith(key):
-                        self.entries.pop((salt, key))
-                    self.entries.put((salt, prefix), entry, size)
+            if len(prefix) <= _BATCH_CHARS or len(tokens) <= self.max_context:
+                self._keep(
+                    salt, key, prefix, array("I", tokens), char_ends, token_ends
+                )
         tokens.extend(self.tokens(text[boundary:]))
         return tokens
+
+    def _keep(self, salt, key, prefix, tokens, char_ends, token_ends):
+        """Cache the prompt `prefix`: its tokens, and where each of its
+        messages and segments ends, in characters and in tokens."""
+        entry = (tokens, char_ends, token_ends)
+        size = sys.getsizeof(prefix) + sys.getsizeof(entry)
+        size += sum(map(sys.getsizeof, entry))
+        if size <= self.entries.budget_bytes:
+            with self.lock:
+                # An extension replaces the prompt it extends, whose
+                # message ends it holds; a branch keeps its own.
+                if key is not None and prefix.startswith(key):
+                    self.entries.pop((salt, key))
+                self.entries.put((salt, prefix), entry, size)
+
+    def reply_start(self, text, salt=0):
+        """What keep_reply extends once the rendered prompt `text`, just
+        encoded, has its reply: the cached prompt's own text, which costs no
+        copy, and the text after it. None where the cache holds no such prompt."""
+        boundary = text.rfind(self.marker) + len(self.marker)
+        with self.lock:
+            for owner, kept in self.entries:
+                if owner == salt and len(kept) == boundary and text.startswith(kept):
+                    return kept, text[boundary:]
+        return None
+
+    def keep_reply(self, salt, start, reply, text):
+        """Cache a finished reply as the model generated it, `reply` its
+        tokens and `text` the text its client was sent, after the prompt of
+        `start` (reply_start). Several token sequences spell one text, and the
+        engine's KV and state are those of the generated one: a next prompt
+        that renders the reply back as the same text then reads the same
+        tokens. Only a reply whose tokens decode to exactly `text` is kept."""
+        prompt, opening = start
+        ids = list(reply)
+        # The stop token that ends the message, which the marker stands for.
+        if ids and ids[-1] == self.marker_id:
+            ids.pop()
+        pieces = []
+        for tag, run in itertools.groupby(ids, self._added_text.get):
+            run = list(run)
+            pieces.append(
+                (tag * len(run), True)
+                if tag is not None
+                else (
+                    self.tokenizer.decode(
+                        run,
+                        skip_special_tokens=False,
+                        clean_up_tokenization_spaces=False,
+                    ),
+                    False,
+                )
+            )
+        # A replacement character can stand for bytes that decode to no text.
+        if "\ufffd" in text or "".join(piece for piece, _ in pieces) != text:
+            return
+        # Marked as the next prompt's is: only the model's own tags are tokens.
+        said = "".join(piece if tag else self.quote(piece) for piece, tag in pieces)
+        prefix = prompt + opening + said + self.marker
+        with self.lock:
+            entry = self.entries.get((salt, prompt))
+        if entry is None:
+            return
+        tokens, char_ends, token_ends = map(array, "IQQ", entry)
+        tokens.extend(self.tokens(opening))
+        tokens.extend(ids)
+        tokens.append(self.marker_id)
+        char_ends.append(len(prefix))
+        token_ends.append(len(tokens))
+        self._keep(salt, prompt, prefix, tokens, char_ends, token_ends)
 
     def split(self, text):
         """`text` cut just past its last marker where the tokenizer splits it
