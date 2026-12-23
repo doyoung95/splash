@@ -982,6 +982,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                    .expertFileCache = config.expertFileCache,
                                    .expertFloorBytes = plan.expertFloorBytes,
                                    .expertFloorShare = plan.expertFloorShare,
+                                   .expertResidentBias = config.expertResidentBias,
                                    .readers = readers,
                                    .weights = config.weights,
                                    .adapter = streamable.adapter};

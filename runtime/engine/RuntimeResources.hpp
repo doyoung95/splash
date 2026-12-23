@@ -172,6 +172,11 @@ struct RuntimeResourcesConfig {
   StreamedSetting expertMemory;
   // --expert-file-cache: allow cached reads of streamed experts on decode.
   bool expertFileCache = false;
+  // --expert-resident-bias: above zero, a streamed MoE target's decode steps
+  // select leaning toward the experts its store holds, by this share of a
+  // row's router score range (model::ExpertStoreOptions::residentBias), which
+  // changes its answers; zero routes as the model does.
+  float expertResidentBias = 0.0f;
   // --sparse-kv-memory: the target of a spill-capable target's hot block
   // cache, at least its floor; none (auto) keeps its floor.
   std::optional<uint64_t> sparseKvMemory;

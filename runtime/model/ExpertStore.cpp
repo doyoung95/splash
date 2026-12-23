@@ -496,6 +496,12 @@ struct ExpertStore::Impl {
   // up to a cycle's rows; each expert's summed weight over the rows (negative
   // when none) orders the experts it names (predictedExperts).
   metal::MetalBuffer predictionScores, predictionRoutes, predictionWeights;
+  // The decode selections' lean toward resident experts and its two uint32
+  // counters, which only the GPU adds to (ExpertStoreOptions::residentBias),
+  // with their values at the last decode load. No buffer without the lean.
+  float residentBias = 0.0f;
+  metal::MetalBuffer residentCounts;
+  std::array<uint32_t, 2> residentCounted{};
   std::vector<float> predictionSum;
   std::vector<uint32_t> everyExpert, predictionOrder;
   // A read-ahead (startAhead) of block `block`'s experts, one a group, on the
@@ -547,11 +553,12 @@ struct ExpertStore::Impl {
   ExpertStoreStats published;
   bool released = false;
   // Per LoadUse, the round trips of the loads' host steps, which their
-  // commands' completions add from Metal's thread.
+  // commands' completions add from Metal's thread; and (2) those of the
+  // decode loads' rounds that read no expert, which are among the decode's.
   struct StepTimes final {
     LatencyHistogram pickup, work, resume;
   };
-  std::array<StepTimes, 2> stepTimes;
+  std::array<StepTimes, 3> stepTimes;
 };
 
 // The expert in a slot, if any, is no longer resident.
@@ -1218,6 +1225,14 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
       }
       route(index, partTiles, rows, use);
       ++use.loads;
+      // What the step's leaning selection added since the last decode load:
+      // it ran before this step, and the counters wrap.
+      if (residentCounts && loadUse == LoadUse::Decode) {
+        const auto *counts = static_cast<const uint32_t *>(residentCounts.contents());
+        use.residentChanged += uint32_t(counts[0] - residentCounted[0]);
+        use.residentDisplaced += uint32_t(counts[1] - residentCounted[1]);
+        residentCounted = {counts[0], counts[1]};
+      }
     } else if (pendingBlock != index) {
       throw std::logic_error("an expert load's round follows another block's load");
     } else if (pending.empty()) {
@@ -1422,6 +1437,12 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   impl.predictionRoutes = predictionBuffer(shape.routesPerToken(), "experts/prediction-routes");
   impl.predictionWeights = predictionBuffer(shape.routesPerToken(), "experts/prediction-weights");
   impl.predictionSum.assign(shape.experts, -1);
+  if (options.residentBias > 0) {
+    impl.residentBias = options.residentBias;
+    impl.residentCounts =
+        backend.allocateBuffer(2 * sizeof(uint32_t), metal::BufferStorage::Shared, "experts/resident-counts");
+    std::memset(impl.residentCounts.contents(), 0, 2 * sizeof(uint32_t));
+  }
   impl.everyExpert.resize(shape.experts);
   for (uint32_t expert = 0; expert < shape.experts; ++expert) impl.everyExpert[expert] = expert;
   impl.jobs = backend.allocateBuffer(uint64_t{shape.experts} * sizeof(uint32_t), metal::BufferStorage::Shared,
@@ -1473,6 +1494,8 @@ void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
   // them.
   weights.stream = impl.streams(block) ? this : nullptr;
   weights.streamBlock = block;
+  weights.residentBias = impl.residentBias;
+  weights.residentCounts = impl.residentCounts;
 }
 
 void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLoadPart> parts, uint32_t block,
@@ -1516,13 +1539,16 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   // millisecond and most end within one, about as long as an idle GPU takes
   // to come back to full speed; a longer prefill chunk's read for tens of ms.
   const metal::HostStepGpu gpu = cycle ? metal::HostStepGpu::Awake : metal::HostStepGpu::Idle;
-  const auto timed = [impl = impl_, use](const metal::HostStepTiming &timing) {
-    Impl::StepTimes &times = impl->stepTimes[static_cast<size_t>(use)];
-    const auto nanoseconds = [](double seconds) { return uint64_t(seconds * 1e9); };
-    times.pickup.add(nanoseconds(timing.pickupSeconds));
-    times.work.add(nanoseconds(timing.workSeconds));
-    times.resume.add(nanoseconds(timing.resumeSeconds));
+  const auto timedAs = [impl = impl_](size_t times) {
+    return [impl, times](const metal::HostStepTiming &timing) {
+      Impl::StepTimes &step = impl->stepTimes[times];
+      const auto nanoseconds = [](double seconds) { return uint64_t(seconds * 1e9); };
+      step.pickup.add(nanoseconds(timing.pickupSeconds));
+      step.work.add(nanoseconds(timing.workSeconds));
+      step.resume.add(nanoseconds(timing.resumeSeconds));
+    };
   };
+  const auto timed = timedAs(static_cast<size_t>(use));
   // Each step's read-ahead starts once the GPU went on (startAhead).
   const auto startAhead = [impl = impl_] { impl->startAhead(); };
   // The first round's step runs beside the passes over the experts resident
@@ -1530,11 +1556,19 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   // resident slot before it claims any): they read the grouping's copy of the
   // slot table, no line of what a load's step writes.
   for (uint32_t round = 0; round < rounds; ++round) {
+    // Whether the round's step staged no expert, which its timing reads once
+    // its command completed, before the step runs again.
+    const auto idle = std::make_shared<std::atomic<bool>>(false);
     graph.host(
-        [impl = impl_, block, use, rows, predicted, tiles, round, rounds, routed] {
+        [impl = impl_, block, use, rows, predicted, tiles, round, rounds, routed, idle] {
           impl->load(block, use, rows, predicted, tiles, round, rounds, routed);
+          idle->store(impl->staged.empty());
         },
-        timed, gpu, startAhead, round ? std::function<void()>{} : beside,
+        [timed, idleTimed = timedAs(2), use, idle](const metal::HostStepTiming &timing) {
+          timed(timing);
+          if (use == LoadUse::Decode && idle->load()) idleTimed(timing);
+        },
+        gpu, startAhead, round ? std::function<void()>{} : beside,
         {impl.tables, impl.loadTables, impl.staging, impl.jobs, impl.sources, impl.grid});
     ops::MoE::addExpertLoad(graph, impl.staging, size.chunks, impl.jobs, impl.sources, size.load,
                             static_cast<uint32_t>(std::min<uint64_t>(routable, impl.places.count)),
@@ -1556,12 +1590,15 @@ ExpertStoreStats ExpertStore::stats() const {
     const std::lock_guard lock(impl_->statsMutex);
     result = impl_->published;
   }
-  for (size_t use = 0; use < impl_->stepTimes.size(); ++use) {
+  for (size_t use = 0; use < std::size(result.uses); ++use) {
     const Impl::StepTimes &times = impl_->stepTimes[use];
     result.uses[use].pickup = times.pickup.snapshot();
     result.uses[use].work = times.work.snapshot();
     result.uses[use].resume = times.resume.snapshot();
   }
+  result.idlePickup = impl_->stepTimes[2].pickup.snapshot();
+  result.idleWork = impl_->stepTimes[2].work.snapshot();
+  result.idleResume = impl_->stepTimes[2].resume.snapshot();
   return result;
 }
 

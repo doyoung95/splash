@@ -519,9 +519,24 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   if (lastOnly && (lanes || shape.sharedSlices != 1 || weights.stream))
     throw std::invalid_argument("last-row routing takes a resident prefill with one shared slice");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
-  MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
-                 scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
+  if (weights.residentBias > 0 && weights.stream && lanes && shape.router == MoeRouter::Softmax) {
+    // The softmax routing's selection (addRoutes) leaning toward the resident
+    // experts (BlockMoeWeights::residentBias); the other routers route as ever.
+    const uint32_t width = shape.routerWidth();
+    requireBytes(weights.residentCounts, 2 * sizeof(uint32_t), "MoE resident counts");
+    addGgufFloat(graph, buffers.input, weights.router, scratch.groupedInput, rows, width, 0, FloatOutput::Float32,
                  plan.configuration().router);
+    graph.add(routingKernel("moe_route_select_f32_resident", shape, &CompiledMoeRouting::selectSuffix),
+              {scratch.groupedInput, buffers.input, weights.sharedScalarGate.plane0, scratch.selectedExperts,
+               scratch.routingWeights, weights.slotTable, buffers.laneRows, weights.residentCounts},
+              MoeResidentRouteParams{{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken},
+                                     weights.residentBias, lanes},
+              {rows, 1, 1}, {width, 1, 1});
+  } else {
+    MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
+                   scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
+                   plan.configuration().router);
+  }
   // The expert passes launch the live tiles alone, on grids the grouping
   // writes with the tile count: a one-lane 35B decode step fills a median of
   // 30 of the 65 tiles it could, and the idle ones' threadgroups, returning at

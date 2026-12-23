@@ -232,6 +232,16 @@ def parse_expert_memory(value):
     return _memory_size(value, "16G", ("off",))
 
 
+def parse_expert_resident_bias(value):
+    try:
+        bias = float(value)
+    except ValueError:
+        bias = math.nan
+    if not 0 <= bias <= 1:
+        raise argparse.ArgumentTypeError("must be a number from 0 to 1 such as 0.05")
+    return bias
+
+
 def parse_sparse_kv_memory(value):
     return _memory_size(value, "1200M", ())
 
@@ -881,6 +891,21 @@ SERVE_OPTIONS = (
         ),
         engine=EngineArgument("--expert-file-cache"),
         needs="experts",
+    ),
+    ServeOption(
+        "--expert-resident-bias",
+        "memory",
+        dict(
+            type=parse_expert_resident_bias,
+            default=None,
+            metavar="SHARE",
+            help="experimental: a MoE model whose experts stream picks, after "
+            "each token's first expert, the experts already in memory over "
+            "others whose router scores are within this share of the token's "
+            "score range, e.g. 0.05, so it reads fewer from the SSD; it "
+            "changes answers (default: 0, the model's own routing)",
+        ),
+        engine=EngineArgument("--expert-resident-bias"),
     ),
     ServeOption(
         "--sparse-kv-memory",

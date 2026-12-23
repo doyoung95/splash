@@ -2657,6 +2657,125 @@ int chainedStress(MetalBackend &backend, int iterations) {
   return failed;
 }
 
+// A streamed block's decode routing with BlockMoeWeights::residentBias
+// (moe_route_select_resident): no bias, a prompt's rows and another router
+// route on the routing's own kernel; a slot table that holds every expert
+// selects that kernel's bits; one that holds the even experts keeps each
+// row's first expert and ranks the rest by score + bias among the resident,
+// as the reference here does on the scores the router wrote, and counts what
+// left the unbiased top-k over the rows of the lanes.
+int residentSelection(MetalBackend &backend) {
+  struct NoLoad final : splash::ops::MoeExpertStream {
+    void addLoad(CommandGraph &, std::span<const splash::ops::MoeLoadPart>, uint32_t,
+                 const std::function<void()> &) const override {}
+  };
+  static const NoLoad stream{};
+  const uint32_t rows = 16, width = kShape.routerWidth();
+  const std::vector<SplashLaneRows> lanes{{0, 8}, {10, 4}};
+  const bool softmax = kShape.router == splash::ops::MoeRouter::Softmax;
+  int failures = 0;
+  const auto fail = [&](const std::string &what) {
+    printf("  resident selection: %s FAIL\n", what.c_str());
+    ++failures;
+  };
+  Model m = makeModel(backend, kShape, 0, false);
+  m.weights.stream = &stream;
+  m.weights.loadSlotTable = m.weights.slotTable;
+  m.weights.residentCounts = zeros(backend, 2 * sizeof(uint32_t), "resident-counts");
+  const MetalBuffer every = m.weights.slotTable;
+  std::vector<uint32_t> evenSlots(kExperts);
+  for (uint32_t e = 0; e < kExperts; ++e) evenSlots[e] = e % 2 ? MOE_SLOT_ABSENT : e;
+  const MetalBuffer even = upload(backend, evenSlots.data(), evenSlots.size() * sizeof(uint32_t), "even-slots");
+  const MoePlan plan = MoE::plan(kShape, rows, moeConfig(backend, MoeExpertTile::M8));
+  Buffers b;
+  b.input = activations(uint64_t{rows} * kHidden);
+  b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
+  b.moe.residual = zeros(backend, uint64_t{rows} * kHidden * 2, "moe-residual");
+  b.moe.output = zeros(backend, uint64_t{rows} * kHidden * 2, "moe-output");
+  allocate(backend, b, plan);
+  const MetalBuffer laneRows = upload(backend, lanes.data(), lanes.size() * sizeof(SplashLaneRows), "lanes");
+  const uint64_t routeBytes = uint64_t{rows} * kRoutes * 4;
+  // A routing's selection kernel and, run, its routes: the experts' ids,
+  // then the weights' bits.
+  const auto route = [&](float bias, const MetalBuffer &table, bool decode, bool run) {
+    m.weights.residentBias = bias;
+    m.weights.slotTable = table;
+    b.moe.lanes = decode ? uint32_t(lanes.size()) : 0;
+    b.moe.laneRows = decode ? laneRows : MetalBuffer{};
+    CommandGraph graph;
+    MoE::addRouting(graph, b.moe, m.weights, plan);
+    const std::string kernel = graph.dispatches()[graph.dispatches().size() - 2].pipelineName;
+    std::vector<uint32_t> routes(2 * rows * kRoutes);
+    if (run) {
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      std::memcpy(routes.data(), b.moe.scratch.selectedExperts.contents(), routeBytes);
+      std::memcpy(routes.data() + rows * kRoutes, b.moe.scratch.routingWeights.contents(), routeBytes);
+    }
+    return std::pair{kernel.find("_resident") != std::string::npos, routes};
+  };
+  const auto counts = [&] {
+    const auto *c = static_cast<const uint32_t *>(m.weights.residentCounts.contents());
+    return std::array{c[0], c[1]};
+  };
+  const auto [plainLeans, plain] = route(0.0f, every, true, true);
+  if (plainLeans) fail("no bias routes on the leaning kernel");
+  if (route(0.5f, every, false, false).first) fail("a prompt's rows route on the leaning kernel");
+  if (!softmax) {
+    if (route(0.5f, every, true, false).first) fail("a router without the leaning kernel routes on it");
+    return failures;
+  }
+  const auto [fullLeans, full] = route(0.5f, every, true, true);
+  if (!fullLeans) fail("a decode step's bias does not route on the leaning kernel");
+  if (full != plain) fail("a table that holds every expert does not select the routing's bits");
+  if (counts() != std::array{0u, 0u}) fail("a table that holds every expert counted changes");
+
+  const float bias = 0.25f;
+  const std::vector<uint32_t> leaning = route(bias, even, true, true).second;
+  const auto *scores = static_cast<const float *>(b.moe.scratch.groupedInput.contents());
+  uint32_t changed = 0, kept = 0;
+  double displaced = 0;
+  for (uint32_t row = 0; row < rows; ++row) {
+    const float *s = scores + uint64_t{row} * width;
+    const auto [low, high] = std::minmax_element(s, s + kExperts);
+    const float beta = bias * (*high - *low);
+    // The experts by score, then id; and by score + beta of the resident.
+    std::vector<uint32_t> ranked(kExperts);
+    std::iota(ranked.begin(), ranked.end(), 0u);
+    std::stable_sort(ranked.begin(), ranked.end(), [&](uint32_t a, uint32_t c) { return s[a] > s[c]; });
+    const auto key = [&](uint32_t e) { return e % 2 ? s[e] : s[e] + beta; };
+    std::vector<uint32_t> chosen(ranked.begin() + 1, ranked.end());
+    std::stable_sort(chosen.begin(), chosen.end(), [&](uint32_t a, uint32_t c) { return key(a) > key(c); });
+    chosen.insert(chosen.begin(), ranked[0]);
+    chosen.resize(kTopK);
+    const uint32_t *got = leaning.data() + uint64_t{row} * kRoutes;
+    if (!std::equal(chosen.begin(), chosen.end(), got)) fail("row " + std::to_string(row) + " left the reference's experts");
+    const bool counted = row < 8 || (row >= 10 && row < 14);
+    double all = 0, sum = 0, left = 0;
+    for (uint32_t k = 0; k < kTopK; ++k) {
+      all += std::exp(double(s[ranked[k]]) - *high);
+      sum += std::exp(double(s[chosen[k]]) - *high);
+    }
+    for (uint32_t k = 0; k < kTopK; ++k) {
+      float weight;
+      std::memcpy(&weight, &leaning[uint64_t{rows + row} * kRoutes + k], sizeof(weight));
+      if (std::abs(weight - std::exp(double(s[chosen[k]]) - *high) / sum) > 1e-4)
+        fail("row " + std::to_string(row) + " does not weigh its experts by their scores");
+      if (std::find(chosen.begin(), chosen.end(), ranked[k]) != chosen.end()) continue;
+      kept += !counted;
+      changed += counted;
+      if (counted) left += std::exp(double(s[ranked[k]]) - *high);
+    }
+    displaced += left / all;
+  }
+  if (!changed) fail("the bias changed no route of the lanes' rows");
+  const auto [gotChanged, gotDisplaced] = counts();
+  if (gotChanged != changed) fail("counted " + std::to_string(gotChanged) + " of " + std::to_string(changed) + " changes");
+  if (std::abs(gotDisplaced / double(MOE_RESIDENT_WEIGHT_ONE) - displaced) > 1e-3 * rows)
+    fail("the displaced weight is not the reference's");
+  if (!failures) printf("  resident selection: %u routes changed in the lanes, %u outside PASS\n", changed, kept);
+  return failures;
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool stress = argc == 4 && std::string(argv[2]) == "float-stress";
@@ -2692,7 +2811,7 @@ int main(int argc, const char *argv[]) {
                                          floatOnlyChain(backend)
                                    : 0) +
                            moe(backend) + routingLoads(backend) + (floats ? nativeRouter(backend) : 0) +
-                           permutedSlots(backend) +
+                           permutedSlots(backend) + residentSelection(backend) +
                            laneRowsRoute(backend, "lanes of 8/5/2/1/7/3/8/1 rows, 29 of no lane", 64,
                                          {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}}) +
                            laneRowsRoute(backend, "lanes of 6/2/3 rows, 49 of no lane", 60, {{0, 6}, {6, 2}, {8, 3}}) +

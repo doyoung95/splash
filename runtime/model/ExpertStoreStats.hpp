@@ -48,7 +48,10 @@ struct ExpertStoreStats final {
   // the bytes read from the sources (ahead or not, routed or not), and the
   // round trips of the loads' host steps, one per round (metal::
   // HostStepTiming: the GPU's work before a step to the runner taking it up,
-  // its work, its end to the GPU's work after it).
+  // its work, its end to the GPU's work after it). Of a decode step's with
+  // ExpertStoreOptions::residentBias, the routes that left the unbiased
+  // top-k and the unbiased routing weights of the experts they left, in
+  // 1 / MOE_RESIDENT_WEIGHT_ONE.
   struct Use final {
     uint64_t loads = 0;
     uint64_t routed = 0;
@@ -56,9 +59,14 @@ struct ExpertStoreStats final {
     uint64_t prefetched = 0;
     uint64_t readAhead = 0;
     uint64_t readBytes = 0;
+    uint64_t residentChanged = 0;
+    uint64_t residentDisplaced = 0;
     LatencyStats pickup, work, resume;
   };
   Use uses[2];
+  // The round trips, among uses[1]'s, of the decode loads' rounds that read
+  // no expert: every expert their step routed was resident.
+  LatencyStats idlePickup, idleWork, idleResume;
   // Why a load failed, which fails every later load too; empty while none
   // has.
   std::string failure;

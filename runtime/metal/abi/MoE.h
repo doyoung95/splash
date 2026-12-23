@@ -42,6 +42,20 @@ struct MoeBiasedRouteParams {
 static_assert(sizeof(MoeBiasedRouteParams) == 20,
               "biased MoE routing parameters are 20 bytes on both sides");
 
+// A selection leaning toward resident experts (ops::BlockMoeWeights::
+// residentBias): the bias as a share of the row's score range, and the lanes
+// whose rows its counters count, beside the routing's parameters.
+struct MoeResidentRouteParams {
+  MoeRouteParams route;
+  float bias;
+  uint32_t lanes;
+};
+
+static_assert(sizeof(MoeResidentRouteParams) == 24,
+              "resident MoE routing parameters are 24 bytes on both sides");
+// The fixed point of the routing weight the counters sum (counts[1]).
+#define MOE_RESIDENT_WEIGHT_ONE 65536u
+
 // Every row carries top_k routed experts followed by the slices of the shared
 // expert, ids `experts` on, whose routing weight is the sigmoid of the
 // block's scalar gate or 1 (ops::MoeShape). Routes are sorted by expert into

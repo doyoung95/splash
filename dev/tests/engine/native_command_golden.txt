@@ -62,6 +62,7 @@ ple_file_cache_off | --ple-file-cache off | auto auto --ple-file-cache off
 ple_file_cache_default | --ple-file-cache auto | auto auto
 expert_memory | --expert-memory 16G | auto auto --expert-memory 17179869184
 expert_memory_off | --expert-memory off | auto auto --expert-memory off
+expert_resident_bias | --expert-resident-bias 0.05 | auto auto --expert-resident-bias 0.05
 expert_memory_auto | --expert-memory auto --ple-memory auto | auto auto
 expert_file_cache | --expert-file-cache on | auto auto --expert-file-cache on
 expert_file_cache_off | --expert-file-cache off | auto auto

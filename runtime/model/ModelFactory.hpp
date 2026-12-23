@@ -57,6 +57,8 @@ struct ModelLoadOptions final {
   bool expertFileCache = false;
   uint64_t expertFloorBytes = 0;
   double expertFloorShare = kExpertFloorShare;
+  // ExpertStoreOptions::residentBias (--expert-resident-bias).
+  float expertResidentBias = 0.0f;
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
   // Reuse the sizing pass's snapshot (including an absent sidecar); without

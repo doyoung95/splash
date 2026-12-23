@@ -278,6 +278,14 @@ struct BlockMoeWeights final {
   bool sharedLora = false;
   // Both halves of an oQh gate_up_proj share the input transform.
   bool fusedTrellisGateUp = false;
+  // Above zero, a streamed block's decode steps of a softmax router select
+  // leaning toward the experts the slot table holds, by this share of a row's
+  // score range (moe_route_select_resident, which reads the slot table before
+  // the step's grouping, with no host step between them), and add what that
+  // changed to residentCounts, two uint32 (ExpertStoreOptions::residentBias).
+  // Zero routes as without it: prompts and a load's predictions always do.
+  float residentBias = 0.0f;
+  metal::MetalBuffer residentCounts = {};
 };
 // The one chunk of a block whose routed segments hold all its `slots`
 // experts, slot e expert e: its floor chunk, of floorSlots = chunkSlots =

@@ -144,6 +144,11 @@ struct ExpertStoreOptions final {
   // The share of each streamed size's slots its floor holds where floorBytes
   // is zero, which the model's plan sets.
   double floorShare = kExpertFloorShare;
+  // Above zero, decode steps select leaning toward the experts the store
+  // holds, by this share of a row's router score range
+  // (ops::BlockMoeWeights::residentBias, --expert-resident-bias). Zero
+  // routes as the model does.
+  float residentBias = 0.0f;
   // The readers its reads run on: the engine's one pool, which the other
   // streamed weights and KV reads share.
   std::shared_ptr<SsdReaders> readers;

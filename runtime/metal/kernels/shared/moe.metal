@@ -226,6 +226,164 @@ kernel void moe_route_select_f32_sigmoid_biased_s0(device const float *scores [[
                                                    simd_lane, simd_group, row_scores, ordered);
 }
 
+// A decode step's softmax selection that leans toward the experts the block's
+// slot table holds (ops::BlockMoeWeights::residentBias), so that its load
+// reads fewer: rank 0 is the row's highest score as moe_route_selection ranks
+// it, and each later rank the highest score + beta among the resident experts
+// left and score among the others, beta = params.bias times the row's score
+// range, then the higher score, then the lower id (so a table that holds
+// every expert selects moe_route_selection's experts in its order). The
+// weights are the softmax of the selected experts' scores, which the bias only
+// ranked. counts[0] sums the experts of the unbiased top_k the selection
+// left, and counts[1] their unbiased routing weights (in 1 /
+// MOE_RESIDENT_WEIGHT_ONE), over the rows of the step's lanes.
+template <uint Slots>
+inline void moe_route_select_resident(device const float *scores, device bfloat *input,
+                                      device const float *shared_gate, device uint *selected,
+                                      device float *routing_weights, device const uint *slots,
+                                      device const SplashLaneRows *lane_rows, device atomic_uint *counts,
+                                      constant MoeResidentRouteParams &params, uint row, uint thread_index,
+                                      uint simd_lane, uint simd_group, threadgroup float *row_scores,
+                                      threadgroup float *ordered, threadgroup float *scalar_partials) {
+  constexpr uint Simdgroups = Slots / 32;
+  constexpr uint ExpertsPerLane = Slots / 32;
+  const uint experts = params.route.experts;
+  const uint top_k = params.route.top_k;
+  if (row >= params.route.rows)
+    return;
+  row_scores[thread_index] =
+      thread_index < experts ? scores[ulong(row) * Slots + thread_index] : -numeric_limits<float>::infinity();
+  device bfloat *row_input = input + ulong(row) * params.route.input_size;
+  float scalar = 0.0f;
+  for (uint dimension = thread_index; dimension < params.route.input_size; dimension += Slots)
+    scalar += float(row_input[dimension]) * shared_gate[dimension];
+  scalar = simd_sum(scalar);
+  if (simd_lane == 0)
+    scalar_partials[simd_group] = scalar;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const ulong row_routes = ulong(row) * (top_k + 1);
+  if (thread_index == 0) {
+    float total = 0.0f;
+    for (uint partial = 0; partial < Simdgroups; ++partial)
+      total += scalar_partials[partial];
+    selected[row_routes + top_k] = experts;
+    routing_weights[row_routes + top_k] = splash_sigmoid(total);
+  }
+  if (simd_group != 0)
+    return;
+  // Lane l holds experts l, l + 32, ...: their scores and, of the resident
+  // ones, beta.
+  float lane_scores[ExpertsPerLane];
+  float lane_bias[ExpertsPerLane];
+  float lane_high = -numeric_limits<float>::infinity();
+  float lane_low = numeric_limits<float>::infinity();
+  for (uint slot = 0; slot < ExpertsPerLane; ++slot) {
+    const uint expert = simd_lane + 32 * slot;
+    lane_scores[slot] = row_scores[expert];
+    lane_bias[slot] = expert < experts && !(slots[expert] & MOE_SLOT_ABSENT) ? 1.0f : 0.0f;
+    if (expert < experts) {
+      lane_high = max(lane_high, lane_scores[slot]);
+      lane_low = min(lane_low, lane_scores[slot]);
+    }
+  }
+  const float high = simd_max(lane_high);
+  const float beta = params.bias * (high - simd_min(lane_low));
+  for (uint slot = 0; slot < ExpertsPerLane; ++slot)
+    lane_bias[slot] *= beta;
+  // The lane's experts each selection took, a bit a slot: the unbiased one
+  // (0), which writes nothing, then the leaning one (1).
+  uint taken[2] = {0u, 0u};
+  for (uint lean = 0; lean < 2; ++lean) {
+    for (uint rank = 0; rank < top_k; ++rank) {
+      float best = -numeric_limits<float>::infinity();
+      float best_score = -numeric_limits<float>::infinity();
+      uint best_slot = 0;
+      for (uint slot = 0; slot < ExpertsPerLane; ++slot) {
+        if (taken[lean] >> slot & 1u)
+          continue;
+        const float biased = lean && rank ? lane_scores[slot] + lane_bias[slot] : lane_scores[slot];
+        if (biased > best || (biased == best && lane_scores[slot] > best_score)) {
+          best = biased;
+          best_score = lane_scores[slot];
+          best_slot = slot;
+        }
+      }
+      const float row_best = simd_max(best);
+      const float row_score = simd_max(best == row_best ? best_score : -numeric_limits<float>::infinity());
+      const uint candidate =
+          best == row_best && best_score == row_score ? simd_lane + 32 * best_slot : 0xFFFFFFFFu;
+      const uint winner = simd_min(candidate);
+      if (candidate == winner)
+        taken[lean] |= 1u << best_slot;
+      if (lean && simd_lane == 0) {
+        ordered[rank] = row_score;
+        selected[row_routes + rank] = winner;
+      }
+    }
+  }
+  // The unbiased selection's softmax terms: all of them, and those of the
+  // experts the leaning one left.
+  const uint left = taken[0] & ~taken[1];
+  float unbiased = 0.0f;
+  float displaced = 0.0f;
+  for (uint slot = 0; slot < ExpertsPerLane; ++slot) {
+    if (!(taken[0] >> slot & 1u))
+      continue;
+    const float term = fast::exp2((lane_scores[slot] - high) * 1.44269504089f);
+    unbiased += term;
+    if (left >> slot & 1u)
+      displaced += term;
+  }
+  const uint changed = simd_sum(popcount(left));
+  unbiased = simd_sum(unbiased);
+  displaced = simd_sum(displaced);
+  if (simd_lane == 0 && changed) {
+    bool counted = false;
+    for (uint lane = 0; lane < params.lanes; ++lane)
+      // Wraps past the rows for a row before the lane's.
+      counted = counted || row - lane_rows[lane].first < lane_rows[lane].rows;
+    if (counted) {
+      atomic_fetch_add_explicit(&counts[0], changed, memory_order_relaxed);
+      atomic_fetch_add_explicit(&counts[1], uint(displaced / unbiased * float(MOE_RESIDENT_WEIGHT_ONE) + 0.5f),
+                                memory_order_relaxed);
+    }
+  }
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint rank = simd_lane; rank < top_k; rank += 32) {
+    float denominator = 0.0f;
+    for (uint other = 0; other < top_k; ++other)
+      denominator += fast::exp2((ordered[other] - ordered[0]) * 1.44269504089f);
+    routing_weights[row_routes + rank] = fast::exp2((ordered[rank] - ordered[0]) * 1.44269504089f) / denominator;
+  }
+}
+// On the softmax routing's slots, under its select suffix after _resident.
+#define MOE_ROUTE_SELECT_RESIDENT_ENTRY(Name, Slots)                           \
+  kernel void Name(                                                            \
+      device const float *scores [[buffer(0)]],                                \
+      device bfloat *input [[buffer(1)]],                                      \
+      device const float *shared_gate [[buffer(2)]],                           \
+      device uint *selected [[buffer(3)]],                                     \
+      device float *routing_weights [[buffer(4)]],                             \
+      device const uint *slots [[buffer(5)]],                                  \
+      device const SplashLaneRows *lane_rows [[buffer(6)]],                    \
+      device atomic_uint *counts [[buffer(7)]],                                \
+      constant MoeResidentRouteParams &params [[buffer(8)]],                   \
+      uint group [[threadgroup_position_in_grid]],                             \
+      uint thread_index [[thread_index_in_threadgroup]],                       \
+      uint simd_lane [[thread_index_in_simdgroup]],                            \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
+    threadgroup float row_scores[Slots];                                       \
+    threadgroup float ordered[Slots];                                          \
+    threadgroup float scalar_partials[Slots / 32];                             \
+    moe_route_select_resident<Slots>(                                          \
+        scores, input, shared_gate, selected, routing_weights, slots,          \
+        lane_rows, counts, params, group, thread_index, simd_lane, simd_group, \
+        row_scores, ordered, scalar_partials);                                 \
+  }
+MOE_ROUTE_SELECT_RESIDENT_ENTRY(moe_route_select_f32_resident, SPLASH_MOE_EXPERT_SLOTS)
+MOE_ROUTE_SELECT_RESIDENT_ENTRY(moe_route_select_f32_resident_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS)
+#undef MOE_ROUTE_SELECT_RESIDENT_ENTRY
+
 // Whether a verified grouping leaves routed route `route` out: its row lies
 // past the last lane's rows, so in no lane's, which no lane verifies
 // (MoeGroupParams).

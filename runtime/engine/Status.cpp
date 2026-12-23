@@ -233,8 +233,15 @@ void writeStreamedExperts(json::Writer &w, const std::optional<model::ExpertStor
             .field("hit_rate",
                    counters.routed ? double(counters.routed - counters.read) / double(counters.routed) : 0.0)
             .field("read_bytes", counters.readBytes)
+            .field("resident_bias_changed", counters.residentChanged)
+            // In 1 / MOE_RESIDENT_WEIGHT_ONE (ExpertStoreStats::Use).
+            .field("resident_bias_displaced_weight", double(counters.residentDisplaced) / 65536.0)
             .key("host_steps");
         writeHostSteps(w, counters.pickup, counters.work, counters.resume);
+        if (use == 1) {
+          w.key("host_steps_no_read");
+          writeHostSteps(w, experts->idlePickup, experts->idleWork, experts->idleResume);
+        }
       });
     }
     w.field("failure", experts->failure);

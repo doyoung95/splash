@@ -215,6 +215,11 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
       result.expertMemory = parseStreamedSetting(option, value);
     } else if (option == "--expert-file-cache") {
       result.expertFileCache = enabled();
+    } else if (option == "--expert-resident-bias") {
+      double bias = 0.0;
+      if (!parseFinite(value, bias) || !(bias >= 0.0 && bias <= 1.0))
+        throw UsageError("--expert-resident-bias requires a number from 0 to 1");
+      result.expertResidentBias = float(bias);
     } else if (option == "--sparse-kv-memory") {
       uint64_t bytes = 0;
       if (value != "auto" && !parsePositive(value, bytes))
