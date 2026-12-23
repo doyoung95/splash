@@ -2800,7 +2800,9 @@ int residentSelection(MetalBackend &backend) {
         if (got[slot] != (k < live ? chosen[k] : MOE_ROUTE_DROPPED)) fail(at + " left the reference's experts");
         if (std::abs(weight - (k < live ? term(chosen[k]) / sum : 0.0)) > 1e-4)
           fail(at + " does not weigh its experts as the reference");
-        if ((routeRows[slot] == ~0u) != (!inLane || k >= live)) fail(at + " grouped a dropped route or left one out");
+        // A verified grouping leaves out rows past the last lane alone (moe_unverified_route), not a gap's.
+        const bool past = row >= lanes.back().first + lanes.back().rows;
+        if ((routeRows[slot] == ~0u) != (past || k >= live)) fail(at + " grouped a dropped route or left one out");
         if (inLane && !has(ranked[k])) {
           ++expected[0];
           left += term(ranked[k]);
