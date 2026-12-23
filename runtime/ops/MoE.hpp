@@ -238,6 +238,21 @@ struct MoeBuffers;
 class MoePlan;
 class MoeExpertStream;
 
+// The experts a streamed block's decode steps of a softmax router keep of a
+// row's expertsPerToken (moe_route_select_resident): the ranks they fill by
+// choice (keep; 0 or more than the block routes keeps them all), the unbiased
+// ranks whose softmax terms normalize the routing weights (reference; 0 the
+// kept experts'), the first ranks left to the unbiased order (protect) and
+// whether the resident experts of the unbiased top that the kept ranks left
+// stay, which read nothing (freeResident). With fewer kept, the ranks a
+// resident bias chooses do so among the unbiased top expertsPerToken.
+struct MoeExpertKeep final {
+  uint32_t keep = 0;
+  uint32_t reference = 0;
+  uint32_t protect = 0;
+  bool freeResident = false;
+};
+
 // The weights of one sparse MoE block, which the loaded model owns. The
 // router is a float segment in the format its checkpoint holds it (a GGUF's
 // F32 or BF16, which llama.cpp keeps unquantized, or a quantized tensor's
@@ -282,9 +297,12 @@ struct BlockMoeWeights final {
   // leaning toward the experts the slot table holds, by this share of a row's
   // score range (moe_route_select_resident, which reads the slot table before
   // the step's grouping, with no host step between them), and add what that
-  // changed to residentCounts, two uint32 (ExpertStoreOptions::residentBias).
-  // Zero routes as without it: prompts and a load's predictions always do.
+  // changed to residentCounts, MOE_RESIDENT_COUNTS uint32
+  // (ExpertStoreOptions::residentBias). Zero routes as without it: prompts and
+  // a load's predictions always do. The same steps keep fewer experts a row
+  // under expertKeep.
   float residentBias = 0.0f;
+  MoeExpertKeep expertKeep = {};
   metal::MetalBuffer residentCounts = {};
 };
 // The one chunk of a block whose routed segments hold all its `slots`

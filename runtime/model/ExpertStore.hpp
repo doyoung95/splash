@@ -149,6 +149,10 @@ struct ExpertStoreOptions final {
   // (ops::BlockMoeWeights::residentBias, --expert-resident-bias). Zero
   // routes as the model does.
   float residentBias = 0.0f;
+  // The experts those steps keep of a row's (ops::BlockMoeWeights::expertKeep,
+  // --expert-keep, --expert-reference, --expert-protect,
+  // --expert-free-resident). The default keeps the model's.
+  ops::MoeExpertKeep expertKeep = {};
   // The readers its reads run on: the engine's one pool, which the other
   // streamed weights and KV reads share.
   std::shared_ptr<SsdReaders> readers;

@@ -112,6 +112,7 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .floorBytes = options.expertFloorBytes,
                                    .floorShare = options.expertFloorShare,
                                    .residentBias = options.expertResidentBias,
+                                   .expertKeep = options.expertKeep,
                                    .readers = options.readers,
                                    .floorChunkBytes = apple7or8 ? kExpertElasticChunkBytes : 0,
                                    .fileCache = options.expertFileCache};

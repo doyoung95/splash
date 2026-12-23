@@ -177,6 +177,9 @@ struct RuntimeResourcesConfig {
   // row's router score range (model::ExpertStoreOptions::residentBias), which
   // changes its answers; zero routes as the model does.
   float expertResidentBias = 0.0f;
+  // --expert-keep and its companions: the experts those steps keep of a row's
+  // (model::ExpertStoreOptions::expertKeep), which changes its answers too.
+  ops::MoeExpertKeep expertKeep = {};
   // --sparse-kv-memory: the target of a spill-capable target's hot block
   // cache, at least its floor; none (auto) keeps its floor.
   std::optional<uint64_t> sparseKvMemory;

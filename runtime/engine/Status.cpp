@@ -236,6 +236,8 @@ void writeStreamedExperts(json::Writer &w, const std::optional<model::ExpertStor
             .field("resident_bias_changed", counters.residentChanged)
             // In 1 / MOE_RESIDENT_WEIGHT_ONE (ExpertStoreStats::Use).
             .field("resident_bias_displaced_weight", double(counters.residentDisplaced) / 65536.0)
+            .field("expert_keep_dropped", counters.routesDropped)
+            .field("expert_keep_free_resident", counters.residentFree)
             .key("host_steps");
         writeHostSteps(w, counters.pickup, counters.work, counters.resume);
         w.key("host_step_gpu_idle_ms");

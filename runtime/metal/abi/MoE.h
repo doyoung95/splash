@@ -43,16 +43,31 @@ static_assert(sizeof(MoeBiasedRouteParams) == 20,
               "biased MoE routing parameters are 20 bytes on both sides");
 
 // A selection leaning toward resident experts (ops::BlockMoeWeights::
-// residentBias): the bias as a share of the row's score range, and the lanes
-// whose rows its counters count, beside the routing's parameters.
+// residentBias) that keeps fewer than top_k of them (ops::MoeExpertKeep): the
+// bias as a share of the row's score range, the lanes whose rows its counters
+// count, the ranks it fills by choice (keep, at most top_k) and the unbiased
+// ranks whose softmax terms sum to the weights' denominator (reference; 0
+// the kept experts'), the first ranks left to the unbiased order (protect, at
+// least one), the unbiased ranks the leaning ones choose among (pool; 0 every
+// expert) and whether the resident experts of the unbiased top_k that the kept
+// ranks left fill the ranks after them, beside the routing's parameters. A
+// rank left empty selects MOE_ROUTE_DROPPED.
 struct MoeResidentRouteParams {
   MoeRouteParams route;
   float bias;
   uint32_t lanes;
+  uint32_t keep;
+  uint32_t reference;
+  uint32_t protect;
+  uint32_t pool;
+  uint32_t free_resident;
 };
 
-static_assert(sizeof(MoeResidentRouteParams) == 24,
-              "resident MoE routing parameters are 24 bytes on both sides");
+static_assert(sizeof(MoeResidentRouteParams) == 44,
+              "resident MoE routing parameters are 44 bytes on both sides");
+#define MOE_ROUTE_DROPPED 0xFFFFFFFFu
+// The selection's counters (ops::BlockMoeWeights::residentCounts).
+#define MOE_RESIDENT_COUNTS 4u
 // The fixed point of the routing weight the counters sum (counts[1]).
 #define MOE_RESIDENT_WEIGHT_ONE 65536u
 

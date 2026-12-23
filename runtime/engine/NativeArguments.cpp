@@ -220,6 +220,18 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv, bool app
       if (!parseFinite(value, bias) || !(bias >= 0.0 && bias <= 1.0))
         throw UsageError("--expert-resident-bias requires a number from 0 to 1");
       result.expertResidentBias = float(bias);
+    } else if (option == "--expert-keep" || option == "--expert-reference" || option == "--expert-protect") {
+      const bool keep = option == "--expert-keep", reference = option == "--expert-reference";
+      uint32_t count = 0;
+      const auto parsed = std::from_chars(value.data(), value.data() + value.size(), count);
+      const bool valid = reference ? !count || (count >= 8 && count <= 64) : count <= 8 && (count || !keep);
+      if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || !valid)
+        throw UsageError(std::string(option) + (keep        ? " requires a count from 1 to 8"
+                                                : reference ? " requires 0 or a count from 8 to 64"
+                                                            : " requires a count from 0 to 8"));
+      (keep ? result.expertKeep.keep : reference ? result.expertKeep.reference : result.expertKeep.protect) = count;
+    } else if (option == "--expert-free-resident") {
+      result.expertKeep.freeResident = enabled();
     } else if (option == "--sparse-kv-memory") {
       uint64_t bytes = 0;
       if (value != "auto" && !parsePositive(value, bytes))

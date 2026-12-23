@@ -242,6 +242,23 @@ def parse_expert_resident_bias(value):
     return bias
 
 
+def _expert_count(low, high, zero=False):
+    """A whole number from low to high, or with `zero` also 0."""
+
+    def parse(value):
+        try:
+            count = int(value)
+        except ValueError:
+            count = -1
+        if not (low <= count <= high or (zero and count == 0)):
+            raise argparse.ArgumentTypeError(
+                f"must be a whole number from {low} to {high}" + (" or 0" if zero else "")
+            )
+        return count
+
+    return parse
+
+
 def parse_sparse_kv_memory(value):
     return _memory_size(value, "1200M", ())
 
@@ -906,6 +923,57 @@ SERVE_OPTIONS = (
             "changes answers (default: 0, the model's own routing)",
         ),
         engine=EngineArgument("--expert-resident-bias"),
+    ),
+    ServeOption(
+        "--expert-keep",
+        "memory",
+        dict(
+            type=_expert_count(1, 8),
+            default=None,
+            metavar="N",
+            help="experimental: a MoE model whose experts stream computes "
+            "only each token's N best experts of its usual eight, so it "
+            "reads and computes fewer; it changes answers (default: all)",
+        ),
+        engine=EngineArgument("--expert-keep"),
+    ),
+    ServeOption(
+        "--expert-reference",
+        "memory",
+        dict(
+            type=_expert_count(8, 64, zero=True),
+            default=None,
+            metavar="N",
+            help="experimental: with --expert-keep, weigh the kept experts "
+            "against the token's N best ones, e.g. 8 or 16, rather than "
+            "against the kept ones alone (default: 0, the kept ones)",
+        ),
+        engine=EngineArgument("--expert-reference"),
+    ),
+    ServeOption(
+        "--expert-protect",
+        "memory",
+        dict(
+            type=_expert_count(0, 8),
+            default=None,
+            metavar="N",
+            help="experimental: with --expert-resident-bias, each token's N "
+            "best experts are kept whether or not they are in memory "
+            "(default: its first)",
+        ),
+        engine=EngineArgument("--expert-protect"),
+    ),
+    ServeOption(
+        "--expert-free-resident",
+        "memory",
+        dict(
+            choices=("off", "on"),
+            default="off",
+            help="experimental: with --expert-keep, a token also keeps those "
+            "of its usual experts that are already in memory, which cost no "
+            "read (default: off)",
+        ),
+        engine=EngineArgument("--expert-free-resident"),
     ),
     ServeOption(
         "--sparse-kv-memory",

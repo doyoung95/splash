@@ -2665,19 +2665,23 @@ int chainedStress(MetalBackend &backend, int iterations) {
   return failed;
 }
 
-// A streamed block's decode routing with BlockMoeWeights::residentBias
-// (moe_route_select_resident): no bias, a prompt's rows and another router
-// route on the routing's own kernel; a slot table that holds every expert
-// selects that kernel's bits; one that holds the even experts keeps each
-// row's first expert and ranks the rest by score + bias among the resident,
-// as the reference here does on the scores the router wrote, and counts what
-// left the unbiased top-k over the rows of the lanes.
+// A streamed block's decode routing with BlockMoeWeights::residentBias and
+// expertKeep (moe_route_select_resident): the defaults, a keep of every
+// expert, a prompt's rows and another router route on the routing's own
+// kernel; a slot table that holds every expert selects that kernel's bits,
+// also where a keep's free resident experts fill the row; one that holds the
+// even experts selects, weighs and counts as the reference here does on the
+// scores the router wrote, and its grouping leaves the dropped routes out.
 int residentSelection(MetalBackend &backend) {
   struct NoLoad final : splash::ops::MoeExpertStream {
     void addLoad(CommandGraph &, std::span<const splash::ops::MoeLoadPart>, uint32_t,
                  const std::function<void()> &) const override {}
   };
   static const NoLoad stream{};
+  struct Lean final {
+    float bias = 0.0f;
+    splash::ops::MoeExpertKeep keep = {};
+  };
   const uint32_t rows = 16, width = kShape.routerWidth();
   const std::vector<SplashLaneRows> lanes{{0, 8}, {10, 4}};
   const bool softmax = kShape.router == splash::ops::MoeRouter::Softmax;
@@ -2690,7 +2694,7 @@ int residentSelection(MetalBackend &backend) {
   Model m = makeModel(backend, kShape, 0, false, rng);
   m.weights.stream = &stream;
   m.weights.loadSlotTable = m.weights.slotTable;
-  m.weights.residentCounts = zeros(backend, 2 * sizeof(uint32_t), "resident-counts");
+  m.weights.residentCounts = zeros(backend, MOE_RESIDENT_COUNTS * sizeof(uint32_t), "resident-counts");
   const MetalBuffer every = m.weights.slotTable;
   std::vector<uint32_t> evenSlots(kExperts);
   for (uint32_t e = 0; e < kExperts; ++e) evenSlots[e] = e % 2 ? MOE_SLOT_ABSENT : e;
@@ -2704,10 +2708,11 @@ int residentSelection(MetalBackend &backend) {
   allocate(backend, b, plan);
   const MetalBuffer laneRows = upload(backend, lanes.data(), lanes.size() * sizeof(SplashLaneRows), "lanes");
   const uint64_t routeBytes = uint64_t{rows} * kRoutes * 4;
-  // A routing's selection kernel and, run, its routes: the experts' ids,
-  // then the weights' bits.
-  const auto route = [&](float bias, const MetalBuffer &table, bool decode, bool run) {
-    m.weights.residentBias = bias;
+  // A routing's selection kernel and, run from zeroed counters, its routes:
+  // the experts' ids, then the weights' bits.
+  const auto route = [&](const Lean &lean, const MetalBuffer &table, bool decode, bool run) {
+    m.weights.residentBias = lean.bias;
+    m.weights.expertKeep = lean.keep;
     m.weights.slotTable = table;
     b.moe.lanes = decode ? uint32_t(lanes.size()) : 0;
     b.moe.laneRows = decode ? laneRows : MetalBuffer{};
@@ -2716,6 +2721,7 @@ int residentSelection(MetalBackend &backend) {
     const std::string kernel = graph.dispatches()[graph.dispatches().size() - 2].pipelineName;
     std::vector<uint32_t> routes(2 * rows * kRoutes);
     if (run) {
+      std::memset(m.weights.residentCounts.contents(), 0, MOE_RESIDENT_COUNTS * sizeof(uint32_t));
       static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
       std::memcpy(routes.data(), b.moe.scratch.selectedExperts.contents(), routeBytes);
       std::memcpy(routes.data() + rows * kRoutes, b.moe.scratch.routingWeights.contents(), routeBytes);
@@ -2724,64 +2730,98 @@ int residentSelection(MetalBackend &backend) {
   };
   const auto counts = [&] {
     const auto *c = static_cast<const uint32_t *>(m.weights.residentCounts.contents());
-    return std::array{c[0], c[1]};
+    return std::array{c[0], c[1], c[2], c[3]};
   };
-  const auto [plainLeans, plain] = route(0.0f, every, true, true);
-  if (plainLeans) fail("no bias routes on the leaning kernel");
-  if (route(0.5f, every, false, false).first) fail("a prompt's rows route on the leaning kernel");
+  const uint32_t half = kTopK / 2, counted = 12;
+  const auto [plainLeans, plain] = route({}, every, true, true);
+  if (plainLeans) fail("the defaults route on the leaning kernel");
+  if (route({0.0f, {kTopK, 0, 2, true}}, every, true, false).first)
+    fail("a keep of every expert routes on the leaning kernel");
+  if (route({0.5f, {half}}, every, false, false).first) fail("a prompt's rows route on the leaning kernel");
   if (!softmax) {
-    if (route(0.5f, every, true, false).first) fail("a router without the leaning kernel routes on it");
+    if (route({0.5f, {half}}, every, true, false).first) fail("a router without the leaning kernel routes on it");
     return failures;
   }
-  const auto [fullLeans, full] = route(0.5f, every, true, true);
+  const auto [fullLeans, full] = route({0.5f}, every, true, true);
   if (!fullLeans) fail("a decode step's bias does not route on the leaning kernel");
   if (full != plain) fail("a table that holds every expert does not select the routing's bits");
-  if (counts() != std::array{0u, 0u}) fail("a table that holds every expert counted changes");
+  if (counts() != std::array{0u, 0u, 0u, 0u}) fail("a table that holds every expert counted changes");
+  const auto [freeLeans, freed] = route({0.0f, {half, 0, 0, true}}, every, true, true);
+  if (!freeLeans) fail("a decode step's keep does not route on the leaning kernel");
+  if (freed != plain) fail("a keep whose free resident experts fill the row does not select the routing's bits");
+  if (counts() != std::array{0u, 0u, 0u, counted * (kTopK - half)}) fail("a full row of free resident experts miscounted");
 
-  const float bias = 0.25f;
-  const std::vector<uint32_t> leaning = route(bias, even, true, true).second;
-  const auto *scores = static_cast<const float *>(b.moe.scratch.groupedInput.contents());
-  uint32_t changed = 0, kept = 0;
-  double displaced = 0;
-  for (uint32_t row = 0; row < rows; ++row) {
-    const float *s = scores + uint64_t{row} * width;
-    const auto [low, high] = std::minmax_element(s, s + kExperts);
-    const float beta = bias * (*high - *low);
-    // The experts by score, then id; and by score + beta of the resident.
-    std::vector<uint32_t> ranked(kExperts);
-    std::iota(ranked.begin(), ranked.end(), 0u);
-    std::stable_sort(ranked.begin(), ranked.end(), [&](uint32_t a, uint32_t c) { return s[a] > s[c]; });
-    const auto key = [&](uint32_t e) { return e % 2 ? s[e] : s[e] + beta; };
-    std::vector<uint32_t> chosen(ranked.begin() + 1, ranked.end());
-    std::stable_sort(chosen.begin(), chosen.end(), [&](uint32_t a, uint32_t c) { return key(a) > key(c); });
-    chosen.insert(chosen.begin(), ranked[0]);
-    chosen.resize(kTopK);
-    const uint32_t *got = leaning.data() + uint64_t{row} * kRoutes;
-    if (!std::equal(chosen.begin(), chosen.end(), got)) fail("row " + std::to_string(row) + " left the reference's experts");
-    const bool counted = row < 8 || (row >= 10 && row < 14);
-    double all = 0, sum = 0, left = 0;
-    for (uint32_t k = 0; k < kTopK; ++k) {
-      all += std::exp(double(s[ranked[k]]) - *high);
-      sum += std::exp(double(s[chosen[k]]) - *high);
+  uint32_t dropped = 0, changed = 0;
+  for (const Lean &lean : {Lean{0.25f}, Lean{0.0f, {half}}, Lean{0.0f, {kTopK - 1, kTopK}},
+                           Lean{0.0f, {half, 2 * kTopK}}, Lean{0.0f, {half, 0, 0, true}},
+                           Lean{1.0f, {half, kTopK, 1}}, Lean{0.25f, {kTopK - 1, 0, 2, true}},
+                           Lean{0.0f, {0, 2 * kTopK}}}) {
+    const std::string label = "bias " + std::to_string(lean.bias) + " keep " + std::to_string(lean.keep.keep) + "/" +
+                              std::to_string(lean.keep.reference) + " protect " + std::to_string(lean.keep.protect) +
+                              (lean.keep.freeResident ? " free" : "") + ", row ";
+    const auto [leans, got] = route(lean, even, true, true);
+    if (!leans) fail(label + "- does not route on the leaning kernel");
+    const auto *scores = static_cast<const float *>(b.moe.scratch.groupedInput.contents());
+    const auto *routeRows = static_cast<const uint32_t *>(b.moe.scratch.routeRows.contents());
+    const uint32_t keep = lean.keep.keep && lean.keep.keep < kTopK ? lean.keep.keep : kTopK;
+    const uint32_t pool = keep < kTopK ? kTopK : kExperts, fixed = std::min(std::max(lean.keep.protect, 1u), keep);
+    std::array<uint32_t, 4> expected{};
+    double displaced = 0;
+    for (uint32_t row = 0; row < rows; ++row) {
+      const float *s = scores + uint64_t{row} * width;
+      const auto [low, high] = std::minmax_element(s, s + kExperts);
+      const float beta = lean.bias * (*high - *low);
+      const auto term = [&](uint32_t e) { return std::exp(double(s[e]) - *high); };
+      // The experts by score, then id: the protected ranks, the pool's others
+      // by score + beta of the resident up to the keep, then with
+      // freeResident the top's resident ones left.
+      std::vector<uint32_t> ranked(kExperts);
+      std::iota(ranked.begin(), ranked.end(), 0u);
+      std::stable_sort(ranked.begin(), ranked.end(), [&](uint32_t a, uint32_t c) { return s[a] > s[c]; });
+      const auto key = [&](uint32_t e) { return e % 2 ? s[e] : s[e] + beta; };
+      std::vector<uint32_t> chosen(ranked.begin() + fixed, ranked.begin() + pool);
+      std::stable_sort(chosen.begin(), chosen.end(), [&](uint32_t a, uint32_t c) { return key(a) > key(c); });
+      chosen.insert(chosen.begin(), ranked.begin(), ranked.begin() + fixed);
+      chosen.resize(keep);
+      const auto has = [&](uint32_t e) { return std::find(chosen.begin(), chosen.end(), e) != chosen.end(); };
+      for (uint32_t k = 0; k < kTopK && lean.keep.freeResident; ++k)
+        if (ranked[k] % 2 == 0 && !has(ranked[k])) chosen.push_back(ranked[k]);
+      const uint32_t live = uint32_t(chosen.size());
+      double all = 0, sum = 0, left = 0;
+      for (uint32_t k = 0; k < kTopK; ++k) all += term(ranked[k]);
+      for (uint32_t k = 0; k < (lean.keep.reference ? lean.keep.reference : live); ++k)
+        sum += term(lean.keep.reference ? ranked[k] : chosen[k]);
+      const bool inLane = row < 8 || (row >= 10 && row < 14);
+      const std::string at = label + std::to_string(row);
+      for (uint32_t k = 0; k < kTopK; ++k) {
+        const uint64_t slot = uint64_t{row} * kRoutes + k;
+        float weight;
+        std::memcpy(&weight, &got[uint64_t{rows} * kRoutes + slot], sizeof(weight));
+        if (got[slot] != (k < live ? chosen[k] : MOE_ROUTE_DROPPED)) fail(at + " left the reference's experts");
+        if (std::abs(weight - (k < live ? term(chosen[k]) / sum : 0.0)) > 1e-4)
+          fail(at + " does not weigh its experts as the reference");
+        if ((routeRows[slot] == ~0u) != (!inLane || k >= live)) fail(at + " grouped a dropped route or left one out");
+        if (inLane && !has(ranked[k])) {
+          ++expected[0];
+          left += term(ranked[k]);
+        }
+      }
+      displaced += left / all;
+      if (inLane) expected[2] += kTopK - live;
+      if (inLane) expected[3] += live - keep;
     }
-    for (uint32_t k = 0; k < kTopK; ++k) {
-      float weight;
-      std::memcpy(&weight, &leaning[uint64_t{rows + row} * kRoutes + k], sizeof(weight));
-      if (std::abs(weight - std::exp(double(s[chosen[k]]) - *high) / sum) > 1e-4)
-        fail("row " + std::to_string(row) + " does not weigh its experts by their scores");
-      if (std::find(chosen.begin(), chosen.end(), ranked[k]) != chosen.end()) continue;
-      kept += !counted;
-      changed += counted;
-      if (counted) left += std::exp(double(s[ranked[k]]) - *high);
-    }
-    displaced += left / all;
+    const auto c = counts();
+    if (c[0] != expected[0] || c[2] != expected[2] || c[3] != expected[3])
+      fail(label + "- counted " + std::to_string(c[0]) + "/" + std::to_string(c[2]) + "/" + std::to_string(c[3]) +
+           " for " + std::to_string(expected[0]) + "/" + std::to_string(expected[2]) + "/" +
+           std::to_string(expected[3]) + " left, dropped and free");
+    if (std::abs(c[1] / double(MOE_RESIDENT_WEIGHT_ONE) - displaced) > 1e-3 * rows)
+      fail(label + "- the displaced weight is not the reference's");
+    changed += expected[0];
+    dropped += expected[2];
   }
-  if (!changed) fail("the bias changed no route of the lanes' rows");
-  const auto [gotChanged, gotDisplaced] = counts();
-  if (gotChanged != changed) fail("counted " + std::to_string(gotChanged) + " of " + std::to_string(changed) + " changes");
-  if (std::abs(gotDisplaced / double(MOE_RESIDENT_WEIGHT_ONE) - displaced) > 1e-3 * rows)
-    fail("the displaced weight is not the reference's");
-  if (!failures) printf("  resident selection: %u routes changed in the lanes, %u outside PASS\n", changed, kept);
+  if (!changed || !dropped) fail("the cases changed or dropped no route of the lanes' rows");
+  if (!failures) printf("  resident selection: %u routes left the top in the lanes, %u dropped PASS\n", changed, dropped);
   return failures;
 }
 

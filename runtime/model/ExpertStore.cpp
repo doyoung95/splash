@@ -410,7 +410,7 @@ struct ExpertStore::Impl {
   }
   void readPiece(const Group &group, const Piece &piece, bool cached = false) const;
   void stage(uint32_t block, uint32_t capacity, ExpertStoreStats::Use &use, bool decode);
-  std::span<const uint32_t> predictedExperts(uint32_t rows, const RoutedRows &routed);
+  std::span<const uint32_t> predictedExperts(uint32_t rows, const RoutedRows &routed, bool decode);
   void planAhead(uint32_t block, std::span<const uint32_t> experts, ExpertStoreStats::Use &use,
                  uint64_t pieceBytes = kAheadPieceBytes);
   void startAhead();
@@ -496,12 +496,14 @@ struct ExpertStore::Impl {
   // up to a cycle's rows; each expert's summed weight over the rows (negative
   // when none) orders the experts it names (predictedExperts).
   metal::MetalBuffer predictionScores, predictionRoutes, predictionWeights;
-  // The decode selections' lean toward resident experts and its two uint32
-  // counters, which only the GPU adds to (ExpertStoreOptions::residentBias),
-  // with their values at the last decode load. No buffer without the lean.
+  // The decode selections' lean toward resident experts, the experts they
+  // keep and their uint32 counters, which only the GPU adds to
+  // (ExpertStoreOptions::residentBias and expertKeep), with their values at the
+  // last decode load. No buffer without the lean or the keep.
   float residentBias = 0.0f;
+  ops::MoeExpertKeep expertKeep;
   metal::MetalBuffer residentCounts;
-  std::array<uint32_t, 2> residentCounted{};
+  std::array<uint32_t, MOE_RESIDENT_COUNTS> residentCounted{};
   std::vector<float> predictionSum;
   std::vector<uint32_t> everyExpert, predictionOrder;
   // A read-ahead (startAhead) of block `block`'s experts, one a group, on the
@@ -834,14 +836,19 @@ void ExpertStore::Impl::stage(uint32_t index, uint32_t capacity, ExpertStoreStat
 
 // The next block's experts a step's prediction names for those of its `rows`
 // rows it routes, by their summed routing weights, the largest first.
-std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t rows, const RoutedRows &routed) {
+std::span<const uint32_t> ExpertStore::Impl::predictedExperts(uint32_t rows, const RoutedRows &routed, bool decode) {
   const auto *selected = static_cast<const uint32_t *>(predictionRoutes.contents());
   const auto *weights = static_cast<const float *>(predictionWeights.contents());
   const uint32_t routes = shape.routesPerToken();
   predictionOrder.clear();
+  // A decode step that keeps fewer experts (expertKeep) reads none ranked from
+  // its keep: those it takes there are resident.
+  const uint32_t kept = decode && expertKeep.keep && shape.router == ops::MoeRouter::Softmax
+                            ? std::min(expertKeep.keep, shape.expertsPerToken)
+                            : shape.expertsPerToken;
   for (uint32_t row = 0; row < rows; ++row) {
     if (!routed.routes(row)) continue;
-    for (uint32_t route = 0; route < shape.expertsPerToken; ++route) {
+    for (uint32_t route = 0; route < kept; ++route) {
       const uint64_t at = uint64_t{row} * routes + route;
       const uint32_t expert = selected[at];
       if (expert >= shape.experts) continue;
@@ -1231,7 +1238,9 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
         const auto *counts = static_cast<const uint32_t *>(residentCounts.contents());
         use.residentChanged += uint32_t(counts[0] - residentCounted[0]);
         use.residentDisplaced += uint32_t(counts[1] - residentCounted[1]);
-        residentCounted = {counts[0], counts[1]};
+        use.routesDropped += uint32_t(counts[2] - residentCounted[2]);
+        use.residentFree += uint32_t(counts[3] - residentCounted[3]);
+        residentCounted = {counts[0], counts[1], counts[2], counts[3]};
       }
     } else if (pendingBlock != index) {
       throw std::logic_error("an expert load's round follows another block's load");
@@ -1258,7 +1267,7 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
     // last repack (readBlockAhead).
     if (predicted) {
       std::vector<uint32_t> experts;
-      for (const uint32_t expert : predictedExperts(rows, routed)) {
+      for (const uint32_t expert : predictedExperts(rows, routed, loadUse == LoadUse::Decode)) {
         if (blocks[index + 1].slot[expert] != kNoSlot) continue;
         experts.push_back(expert);
         // Further guesses compete with demand reads on decode. A short
@@ -1437,11 +1446,12 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   impl.predictionRoutes = predictionBuffer(shape.routesPerToken(), "experts/prediction-routes");
   impl.predictionWeights = predictionBuffer(shape.routesPerToken(), "experts/prediction-weights");
   impl.predictionSum.assign(shape.experts, -1);
-  if (options.residentBias > 0) {
+  if (options.residentBias > 0 || options.expertKeep.keep || options.expertKeep.reference) {
     impl.residentBias = options.residentBias;
-    impl.residentCounts =
-        backend.allocateBuffer(2 * sizeof(uint32_t), metal::BufferStorage::Shared, "experts/resident-counts");
-    std::memset(impl.residentCounts.contents(), 0, 2 * sizeof(uint32_t));
+    impl.expertKeep = options.expertKeep;
+    impl.residentCounts = backend.allocateBuffer(MOE_RESIDENT_COUNTS * sizeof(uint32_t), metal::BufferStorage::Shared,
+                                                 "experts/resident-counts");
+    std::memset(impl.residentCounts.contents(), 0, MOE_RESIDENT_COUNTS * sizeof(uint32_t));
   }
   impl.everyExpert.resize(shape.experts);
   for (uint32_t expert = 0; expert < shape.experts; ++expert) impl.everyExpert[expert] = expert;
@@ -1495,6 +1505,7 @@ void ExpertStore::bind(uint32_t block, ops::BlockMoeWeights &weights) {
   weights.stream = impl.streams(block) ? this : nullptr;
   weights.streamBlock = block;
   weights.residentBias = impl.residentBias;
+  weights.expertKeep = impl.expertKeep;
   weights.residentCounts = impl.residentCounts;
 }
 

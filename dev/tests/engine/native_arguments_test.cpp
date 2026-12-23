@@ -229,6 +229,7 @@ void testServerCommandLines(const char *path) {
        [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Size, 16 * kGiB}; }},
       {"expert_memory_off", [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Off, 0}; }},
       {"expert_resident_bias", [](NativeArguments &read) { read.expertResidentBias = 0.05f; }},
+      {"expert_keep", [](NativeArguments &read) { read.expertKeep = {4, 16, 2, true}; }},
       // Auto is the engine's default, which the server leaves out.
       {"expert_memory_auto", [](NativeArguments &) {}},
       {"expert_file_cache", [](NativeArguments &read) { read.expertFileCache = true; }},
@@ -262,6 +263,9 @@ void testServerCommandLines(const char *path) {
            read.pleFileCache == meant.pleFileCache &&
            read.expertMemory == meant.expertMemory && read.sparseKvMemory == meant.sparseKvMemory &&
            read.expertResidentBias == meant.expertResidentBias &&
+           read.expertKeep.keep == meant.expertKeep.keep && read.expertKeep.reference == meant.expertKeep.reference &&
+           read.expertKeep.protect == meant.expertKeep.protect &&
+           read.expertKeep.freeResident == meant.expertKeep.freeResident &&
            read.kvSpillAlways == meant.kvSpillAlways &&
            read.verifyRows == meant.verifyRows && read.int8Activations == meant.int8Activations &&
            read.weights == meant.weights && read.lanes == meant.lanes;

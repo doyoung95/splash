@@ -51,7 +51,9 @@ struct ExpertStoreStats final {
   // its work, its end to the GPU's work after it). Of a decode step's with
   // ExpertStoreOptions::residentBias, the routes that left the unbiased
   // top-k and the unbiased routing weights of the experts they left, in
-  // 1 / MOE_RESIDENT_WEIGHT_ONE. `idle` is each step's time the GPU ran none
+  // 1 / MOE_RESIDENT_WEIGHT_ONE; with ExpertStoreOptions::expertKeep, the
+  // routes it dropped (whose weights residentDisplaced then sums) and those
+  // it kept past its keep for being resident. `idle` is each step's time the GPU ran none
   // of its command's dispatches (metal::HostStepTiming::idleSeconds).
   struct Use final {
     uint64_t loads = 0;
@@ -62,6 +64,8 @@ struct ExpertStoreStats final {
     uint64_t readBytes = 0;
     uint64_t residentChanged = 0;
     uint64_t residentDisplaced = 0;
+    uint64_t routesDropped = 0;
+    uint64_t residentFree = 0;
     LatencyStats pickup, work, resume, idle;
   };
   Use uses[2];

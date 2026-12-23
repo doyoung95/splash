@@ -111,6 +111,9 @@ struct NativeArguments final {
   model::TableFileCache pleFileCache = model::TableFileCache::Auto;
   // --expert-resident-bias 0..1: RuntimeResourcesConfig::expertResidentBias.
   float expertResidentBias = 0.0f;
+  // --expert-keep 1..8, --expert-reference 0|8..64, --expert-protect 0..8 and
+  // --expert-free-resident on|off: RuntimeResourcesConfig::expertKeep.
+  ops::MoeExpertKeep expertKeep = {};
   // --sparse-kv-memory BYTES|auto: the target of a block-sparse target's hot
   // block cache; none, auto, its floor (RuntimeResourcesConfig::sparseKvMemory).
   std::optional<uint64_t> sparseKvMemory;

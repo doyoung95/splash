@@ -59,6 +59,8 @@ struct ModelLoadOptions final {
   double expertFloorShare = kExpertFloorShare;
   // ExpertStoreOptions::residentBias (--expert-resident-bias).
   float expertResidentBias = 0.0f;
+  // ExpertStoreOptions::expertKeep (--expert-keep).
+  ops::MoeExpertKeep expertKeep = {};
   std::shared_ptr<SsdReaders> readers;
   gguf::Float16Weights weights = gguf::Float16Weights::Published;
   // Reuse the sizing pass's snapshot (including an absent sidecar); without
