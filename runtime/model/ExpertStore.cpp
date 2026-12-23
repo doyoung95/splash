@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <iomanip>
@@ -1272,7 +1273,12 @@ void ExpertStore::Impl::load(uint32_t index, LoadUse loadUse, uint32_t rows, boo
         experts.push_back(expert);
         // Further guesses compete with demand reads on decode. A short
         // prefill can overlap more reads and keeps the full prediction.
-        if (loadUse == LoadUse::Decode) break;
+        // SPLASH_DECODE_READ_AHEAD=N reads up to N ahead on decode, 0 all.
+        static const size_t most = [] {
+          const char *set = std::getenv("SPLASH_DECODE_READ_AHEAD");
+          return set ? size_t(std::strtoul(set, nullptr, 10)) : size_t{1};
+        }();
+        if (loadUse == LoadUse::Decode && most && experts.size() >= most) break;
       }
       planAhead(index + 1, experts, use);
     }
