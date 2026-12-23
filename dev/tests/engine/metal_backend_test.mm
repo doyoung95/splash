@@ -918,6 +918,41 @@ void functionConstantsSpecializePipelines(const std::string &metallibPath) {
     std::cout << "PASS function constants specialize pipelines\n";
 }
 
+// A dispatch marked besidePrevious runs beside the one before it alone: each
+// other one, and the one after a pair, reads what those before it wrote.
+void besideDispatchesKeepTheOthersOrder(const std::string &metallibPath) {
+    MetalBackend backend(metallibPath);
+    constexpr uint32_t words = 1u << 18, rounds = 24;
+    const uint64_t bytes = uint64_t{words} * sizeof(uint32_t);
+    const MetalBuffer a = sharedBuffer(backend, bytes), b = sharedBuffer(backend, bytes), c = sharedBuffer(backend, bytes);
+    std::memset(a.contents(), 0, bytes);
+    std::vector<ComputeDispatch> dispatches;
+    const auto copy = [&](const MetalBuffer &from, const MetalBuffer &to) {
+        dispatches.push_back({"test_copy_u32", {{0, from}, {1, to}}, {{2, &words, sizeof(words)}},
+                              {words / 256, 1, 1}, {256, 1, 1}});
+    };
+    const uint32_t one = 1;
+    const auto add = [&](const MetalBuffer &values) {
+        dispatches.push_back(addition(values, words, one));
+        dispatches.back().threadgroups = {words / 256, 1, 1};
+        dispatches.back().threadsPerThreadgroup = {256, 1, 1};
+    };
+    for (uint32_t round = 0; round < rounds; ++round) {
+        add(a);
+        copy(a, b);
+        copy(a, c);
+        dispatches.back().besidePrevious = true;
+        add(b);
+        copy(b, a);
+    }
+    (void)backend.submitCommandAsync(dispatches).wait();
+    const auto *values = static_cast<const uint32_t *>(a.contents()), *beside = static_cast<const uint32_t *>(c.contents());
+    for (uint32_t word = 0; word < words; ++word)
+        require(values[word] == 2 * rounds && beside[word] == 2 * rounds - 1,
+                "a command with a dispatch beside another ran one before what it reads was written");
+    std::cout << "PASS dispatches beside another keep the others' order\n";
+}
+
 // A pipeline sets exactly its function's function constants, value i at index
 // i: Metal would run one left unset as zero. One short of them, past them, a
 // nonzero value at an index the function does not declare, or one for a
@@ -4424,6 +4459,7 @@ std::span<const splash::test::TestCase> behaviourTests() {
         {"retainsReorderedViews", [] { retainsReorderedViews(metallib); }},
         {"preparedPipelinesCompileAhead", [] { preparedPipelinesCompileAhead(metallib); }},
         {"functionConstantsSpecializePipelines", [] { functionConstantsSpecializePipelines(metallib); }},
+        {"besideDispatchesKeepTheOthersOrder", [] { besideDispatchesKeepTheOthersOrder(metallib); }},
         {"pipelinesSetEveryFunctionConstant", [] { pipelinesSetEveryFunctionConstant(metallib); }},
         {"pipelinesCreatedTogether", [] { pipelinesCreatedTogether(metallib); }},
         {"buffersStayResident", [] { buffersStayResident(metallib); }},

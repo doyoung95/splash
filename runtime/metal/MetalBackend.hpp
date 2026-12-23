@@ -190,6 +190,9 @@ struct ComputeDispatch {
   // The values of the function's uint function constants at indices 0 up,
   // which specialize its pipeline: a pipeline per name and values.
   std::vector<uint32_t> constants = {};
+  // Neither reads nor writes what the dispatch before it writes, nor writes
+  // what that one reads: the two may run at once (CommandGraph::besidePrevious).
+  bool besidePrevious = false;
 };
 
 // A host step's round trip on the host clock (AwakeClock, the time base of

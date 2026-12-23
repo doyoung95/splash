@@ -2382,12 +2382,19 @@ struct MetalBackend::Impl {
                     __unsafe_unretained id<MTLBuffer> buffers[kBufferArgumentEntries];
                     NSUInteger offsets[kBufferArgumentEntries];
                     EncoderResidency encoderResidency(encoderStamps, tables);
+                    // A command some of whose dispatches run beside the one
+                    // before them orders the others by barriers.
+                    const bool beside = std::ranges::any_of(
+                        dispatches, [](const PreparedDispatch &item) { return item.source->besidePrevious; });
                     for (size_t index = 0; index < dispatches.size(); ++index) {
                         encodeSteps(index);
                         const PreparedDispatch &item = dispatches[index];
                         const ComputeDispatch &dispatch = *item.source;
+                        if (encoder && beside && !dispatch.besidePrevious)
+                            [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
                         if (!encoder) {
-                            encoder = [command computeCommandEncoder];
+                            encoder = beside ? [command computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent]
+                                             : [command computeCommandEncoder];
                             if (!encoder) {
                                 failEncoding("unable to create Metal compute encoder");
                             }

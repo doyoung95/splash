@@ -146,6 +146,12 @@ public:
     }
   }
 
+  // Lets the last dispatch run beside the one before it.
+  void besidePrevious() {
+    if (dispatches_.size() < 2) throw std::logic_error("a dispatch runs beside one before it");
+    dispatches_.back().besidePrevious = true;
+  }
+
   // Marks a graph that is encoded only for its pipelines
   // (MetalBackend::preparePipelines) and never runs, as a start's
   // preparations are. Its ops then add their plans' alternates too

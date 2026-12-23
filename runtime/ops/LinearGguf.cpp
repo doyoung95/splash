@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -906,7 +907,17 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
                                return s.formatId == segments.front().formatId;
                              });
       if (!oneFormat) {
-        for (const QuantizedSegment &s : segments) tensor(s, 'a', b.output, b.output);
+        // SPLASH_BESIDE_SEGMENTS=1 (a measurement switch) runs them at once: they
+        // share the table, which they read, and write columns, partials and
+        // counters of their own.
+        static const bool beside = [] {
+          const char *set = std::getenv("SPLASH_BESIDE_SEGMENTS");
+          return set && std::string_view(set) == "1";
+        }();
+        for (const QuantizedSegment &s : segments) {
+          tensor(s, 'a', b.output, b.output);
+          if (beside && &s != &segments.front()) graph.besidePrevious();
+        }
         return;
       }
       const GgufDecodeFusedParams params = decodeFusedSegments(plan, order, bindings);
