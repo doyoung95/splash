@@ -556,7 +556,7 @@ struct ExpertStore::Impl {
   // commands' completions add from Metal's thread; and (2) those of the
   // decode loads' rounds that read no expert, which are among the decode's.
   struct StepTimes final {
-    LatencyHistogram pickup, work, resume;
+    LatencyHistogram pickup, work, resume, idle;
   };
   std::array<StepTimes, 3> stepTimes;
 };
@@ -1546,6 +1546,7 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
       step.pickup.add(nanoseconds(timing.pickupSeconds));
       step.work.add(nanoseconds(timing.workSeconds));
       step.resume.add(nanoseconds(timing.resumeSeconds));
+      step.idle.add(nanoseconds(timing.idleSeconds));
     };
   };
   const auto timed = timedAs(static_cast<size_t>(use));
@@ -1595,6 +1596,7 @@ ExpertStoreStats ExpertStore::stats() const {
     result.uses[use].pickup = times.pickup.snapshot();
     result.uses[use].work = times.work.snapshot();
     result.uses[use].resume = times.resume.snapshot();
+    result.uses[use].idle = times.idle.snapshot();
   }
   result.idlePickup = impl_->stepTimes[2].pickup.snapshot();
   result.idleWork = impl_->stepTimes[2].work.snapshot();

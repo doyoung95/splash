@@ -847,6 +847,8 @@ struct HostSteps {
         std::optional<uint32_t> release;
         // The last buffer of an earlier step's beside dispatches, if any.
         __weak id<MTLCommandBuffer> besideBefore = nil;
+        // The buffer of the step's own beside dispatches, if any.
+        __weak id<MTLCommandBuffer> beside = nil;
     };
     __strong id<MTLSharedEvent> readyEvent = nil;
     // The last buffer of beside dispatches handed on (the encoder's alone).
@@ -927,6 +929,9 @@ struct HostSteps {
             timing.pickupSeconds = std::max(0.0, step.pickup - before.GPUEndTime);
             timing.workSeconds = step.done - step.pickup;
             timing.resumeSeconds = std::max(0.0, after.GPUStartTime - step.done);
+            id<MTLCommandBuffer> beside = step.beside;
+            const double worked = std::max(before.GPUEndTime, beside ? beside.GPUEndTime : 0.0);
+            timing.idleSeconds = std::max(0.0, after.GPUStartTime - worked);
             step.timed(timing);
         }
     }
@@ -2051,7 +2056,8 @@ struct MetalBackend::Impl {
         made.next = [queue commandBuffer];
         if (!made.next) failEncoding("unable to create Metal command buffer");
         steps->steps.push_back(
-            {ready, step.work, step.timed, step.then, command, made.next, 0.0, 0.0, released, steps->lastBeside});
+            {ready, step.work, step.timed, step.then, command, made.next, 0.0, 0.0, released, steps->lastBeside,
+             made.beside});
         if (made.beside) steps->lastBeside = made.beside;
         // `leading` holds the buffers handed on, nothing failing in between.
         leading.push_back(command);

@@ -17,11 +17,13 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <variant>
 #include <vector>
 
@@ -794,7 +796,15 @@ protected:
         layers.addPrefillExperts(steps[at], index);
       }
       // Leave space for display work between long prefill layers on Apple7/8.
-      if (operators_.calibration().simdgroupMma && index + 1 < range.end) steps.front().graph.split();
+      // A decode step's layers split too, unless SPLASH_DECODE_LAYER_SPLIT=0
+      // (a measurement switch): the break orders nothing, and Apple9+ runs
+      // every step without it.
+      static const bool splitDecode = [] {
+        const char *set = std::getenv("SPLASH_DECODE_LAYER_SPLIT");
+        return !set || std::string_view(set) != "0";
+      }();
+      if (operators_.calibration().simdgroupMma && index + 1 < range.end && (splitDecode || !steps.front().decode))
+        steps.front().graph.split();
     }
     std::vector<metal::MetalBuffer> outputs;
     if (range.end != geometry_.layers) return outputs;

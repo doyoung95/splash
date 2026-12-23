@@ -200,6 +200,10 @@ struct HostStepTiming {
   double pickupSeconds = 0.0;
   double workSeconds = 0.0;
   double resumeSeconds = 0.0;
+  // From the later end of the buffer before the step and of the step's
+  // beside dispatches' to the start of the buffer after it: the time the GPU
+  // ran none of the command's dispatches (an awake step's spin runs in it).
+  double idleSeconds = 0.0;
 };
 
 // What the GPU does through a host step (EventStep::Kind::Host): it idles,

@@ -238,6 +238,8 @@ void writeStreamedExperts(json::Writer &w, const std::optional<model::ExpertStor
             .field("resident_bias_displaced_weight", double(counters.residentDisplaced) / 65536.0)
             .key("host_steps");
         writeHostSteps(w, counters.pickup, counters.work, counters.resume);
+        w.key("host_step_gpu_idle_ms");
+        writeLatency(w, counters.idle);
         if (use == 1) {
           w.key("host_steps_no_read");
           writeHostSteps(w, experts->idlePickup, experts->idleWork, experts->idleResume);

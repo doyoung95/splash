@@ -835,14 +835,15 @@ void testStreamedExpertsStatus() {
               "\"read_ahead\":0,\"hit_rate\":0,\"read_bytes\":0,\"resident_bias_changed\":0,"
               "\"resident_bias_displaced_weight\":0,\"host_steps\":{\"pickup_ms\":" +
               none + ",\"work_ms\":" + none + ",\"resume_ms\":" + none +
-              "}},"
+              "},\"host_step_gpu_idle_ms\":" + none + "},"
               "\"decode\":{\"loads\":480,\"routed\":4000,\"read\":1000,\"prefetched\":600,"
               "\"read_ahead\":900,\"hit_rate\":0.75,\"read_bytes\":1973000000,\"resident_bias_changed\":70,"
               "\"resident_bias_displaced_weight\":0.5,\"host_steps\":"
               "{\"pickup_ms\":{\"p50\":0.032,\"p95\":0.032,\"p99\":0.064,\"max\":0.09,\"total\":11.5,"
               "\"samples\":500},\"work_ms\":{\"p50\":0.512,\"p95\":2.048,\"p99\":8.192,\"max\":9.5,"
               "\"total\":240,\"samples\":500},\"resume_ms\":{\"p50\":0.128,\"p95\":0.128,\"p99\":16.384,"
-              "\"max\":12.5,\"total\":48.5,\"samples\":500}},\"host_steps_no_read\":{\"pickup_ms\":" +
+              "\"max\":12.5,\"total\":48.5,\"samples\":500}},\"host_step_gpu_idle_ms\":" + none +
+              ",\"host_steps_no_read\":{\"pickup_ms\":" +
               none + ",\"work_ms\":" + none + ",\"resume_ms\":" + none + "}},\"failure\":\"injected\"}") != std::string::npos,
           "streamed experts' status differs");
   // Both uses' reads count among the weights' reads beside the SSD cache's.
