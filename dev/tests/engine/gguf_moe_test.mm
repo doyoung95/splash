@@ -244,7 +244,11 @@ bool inside(float got, double exact, double bound) {
 // Apple7/8 run the staged MoE plans on their MMA kernels (MoeGgufTile::Mma,
 // kernels/shared/moe_gguf_mma.metal), and neither the register nor the neural
 // accelerator tiles, whose MPP matmuls run far below their MMA rate.
-bool mmaTiles(const MetalBackend &backend) { return backend.capabilities().appleGpuFamily < 9; }
+// SPLASH_TEST_GPU_FAMILY=7 runs them on any GPU.
+bool mmaTiles(const MetalBackend &backend) {
+  const char *family = std::getenv("SPLASH_TEST_GPU_FAMILY");
+  return (family ? uint32_t(std::atoi(family)) : backend.capabilities().appleGpuFamily) < 9;
+}
 MoeGgufTile moeTile(const MetalBackend &backend) { return mmaTiles(backend) ? MoeGgufTile::Mma : MoeGgufTile::Staged; }
 MoeConfig moeConfig(const MetalBackend &backend, MoeExpertTile tile) {
   return MoeConfig{.expertTile = tile, .ggufTile = moeTile(backend)};
@@ -1822,9 +1826,13 @@ int moe(MetalBackend &backend) {
     printf("column down of two blocks: skipped (%u inputs hold fewer than two of the formats' 256-input blocks)\n",
            kIntermediate);
   else
-    for (const Fmt down : {fmtNamed("q4k"), fmtNamed("q6k")}) {
-      const Model m = makeModel(backend, shape,
-                                {fmtNamed("q40"), fmtNamed("q40"), down, fmtNamed("q40"), fmtNamed("q40"), down}, rng);
+    // IQ2_XS, down in most blocks of Qwen4 35B-A3B's UD-IQ2_XXS, runs both ways round: a column down, and column
+    // gate and up on a Q4_0 down.
+    for (const auto &[gateUp, down] : {std::array<Fmt, 2>{fmtNamed("q40"), fmtNamed("q4k")},
+                                       std::array<Fmt, 2>{fmtNamed("q40"), fmtNamed("q6k")},
+                                       std::array<Fmt, 2>{fmtNamed("q40"), fmtNamed("iq2xs")},
+                                       std::array<Fmt, 2>{fmtNamed("iq2xs"), fmtNamed("q40")}}) {
+      const Model m = makeModel(backend, shape, {gateUp, gateUp, down, gateUp, gateUp, down}, rng);
       std::map<std::pair<uint32_t, uint32_t>, GateUp> products;
       Stats stats;
       failures += columnRuns(backend, b, m, formatNames(m), products, stats);

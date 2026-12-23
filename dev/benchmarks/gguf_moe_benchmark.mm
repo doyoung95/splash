@@ -192,7 +192,10 @@ int timing(MetalBackend &backend, MoeShape shape, uint32_t rounds, bool int8, Fm
     }
     return 100.0 * column / tiles;
   };
-  const splash::ops::ExecutionPlans plans(backend.capabilities(), splash::ops::Int8Activations::On);
+  // SPLASH_TEST_GPU_FAMILY=7 plans the layers as Apple7/8 does (its MMA expert kernels) on any GPU.
+  splash::DeviceCapabilities planned = backend.capabilities();
+  if (const char *family = std::getenv("SPLASH_TEST_GPU_FAMILY")) planned.appleGpuFamily = uint32_t(std::atoi(family));
+  const splash::ops::ExecutionPlans plans(planned, splash::ops::Int8Activations::On);
   printf("%s, GPU family %u, %u cores: MoE %ux%u, %u experts, top %u, %s router, %u shared slice(s)%s, %s/%s/%s, "
          "median GPU ms per layer of %u rounds\n",
          backend.capabilities().deviceName.c_str(), backend.capabilities().appleGpuFamily,
