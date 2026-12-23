@@ -2678,7 +2678,8 @@ int residentSelection(MetalBackend &backend) {
     printf("  resident selection: %s FAIL\n", what.c_str());
     ++failures;
   };
-  Model m = makeModel(backend, kShape, 0, false);
+  std::mt19937 rng(0x7e5);
+  Model m = makeModel(backend, kShape, 0, false, rng);
   m.weights.stream = &stream;
   m.weights.loadSlotTable = m.weights.slotTable;
   m.weights.residentCounts = zeros(backend, 2 * sizeof(uint32_t), "resident-counts");
@@ -2688,7 +2689,7 @@ int residentSelection(MetalBackend &backend) {
   const MetalBuffer even = upload(backend, evenSlots.data(), evenSlots.size() * sizeof(uint32_t), "even-slots");
   const MoePlan plan = MoE::plan(kShape, rows, moeConfig(backend, MoeExpertTile::M8));
   Buffers b;
-  b.input = activations(uint64_t{rows} * kHidden);
+  b.input = activations(uint64_t{rows} * kHidden, rng);
   b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
   b.moe.residual = zeros(backend, uint64_t{rows} * kHidden * 2, "moe-residual");
   b.moe.output = zeros(backend, uint64_t{rows} * kHidden * 2, "moe-output");
@@ -2780,12 +2781,15 @@ int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool stress = argc == 4 && std::string(argv[2]) == "float-stress";
     const bool chained = argc == 4 && std::string(argv[2]) == "chained-stress";
-    if (argc != 2 && !stress && !chained) {
-      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress|chained-stress <iterations>]\n";
+    const bool resident = argc == 3 && std::string(argv[2]) == "resident";
+    if (argc != 2 && !stress && !chained && !resident) {
+      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress|chained-stress <iterations>|resident]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
+      // The leaning selection alone, which shader validation compiles on every GPU.
+      if (resident) return residentSelection(backend) ? 1 : 0;
       splash::test::skipUnvalidatableOn(backend.capabilities().isApple7Or8());
       // Skipped where shader validation cannot compile the partial-input test kernel, as on Apple7/8
       // (splash::test::unlessUnvalidatable).
