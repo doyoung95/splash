@@ -552,8 +552,10 @@ def _server(args, model_dir, record):
         str(record),
         *serve_options.serve_argv(args),
     ]
+    # macOS reads MallocLargeCache as a process starts: 0 returns the large
+    # blocks it frees, about 160 MB once the tokenizer has loaded.
     environment = dict(
-        os.environ,
+        {"MallocLargeCache": "0"} | os.environ,
         PYTHONUNBUFFERED="1",
         TRANSFORMERS_VERBOSITY="error",
         PYTHONPATH=str(ROOT),

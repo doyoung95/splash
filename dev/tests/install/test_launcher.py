@@ -1758,6 +1758,32 @@ class LauncherTests(unittest.TestCase):
                 # The server has no such option: the environment carries it.
                 self.assertNotIn("--offline", argv)
 
+    def test_server_returns_large_freed_blocks_unless_the_user_says_otherwise(self):
+        for given, expected in ((None, "0"), ("1", "1")):
+            with (
+                self.subTest(given=given),
+                tempfile.TemporaryDirectory() as temporary,
+                mock.patch.dict(os.environ),
+            ):
+                runtime = Path(temporary)
+                os.environ.pop("MallocLargeCache", None)
+                if given is not None:
+                    os.environ["MallocLargeCache"] = given
+                with (
+                    mock.patch.object(launcher, "RUNTIME_DIR", runtime),
+                    mock.patch.object(launcher.socket, "socket"),
+                    mock.patch.object(launcher, "_ensure_installed"),
+                    mock.patch.object(
+                        launcher.model_artifacts,
+                        "selection_link",
+                        return_value=runtime / "selected",
+                    ),
+                    mock.patch.object(launcher.os, "execve") as execute,
+                ):
+                    launcher.main(["serve", "--model", MODEL_ID])
+                environment = execute.call_args.args[2]
+                self.assertEqual(environment["MallocLargeCache"], expected)
+
     def test_server_is_given_the_selection_link_whose_assembly_it_holds(self):
         # The server holds the assembly the link names when it starts, and
         # serves it however an installation moves the link.
