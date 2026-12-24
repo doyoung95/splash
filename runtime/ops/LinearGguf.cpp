@@ -907,12 +907,12 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
                                return s.formatId == segments.front().formatId;
                              });
       if (!oneFormat) {
-        // SPLASH_BESIDE_SEGMENTS=1 (a measurement switch) runs them at once: they
+        // They run at once, unless SPLASH_BESIDE_SEGMENTS=0 is set: they
         // share the table, which they read, and write columns, partials and
         // counters of their own.
         static const bool beside = [] {
           const char *set = std::getenv("SPLASH_BESIDE_SEGMENTS");
-          return set && std::string_view(set) == "1";
+          return !set || std::string_view(set) != "0";
         }();
         for (const QuantizedSegment &s : segments) {
           tensor(s, 'a', b.output, b.output);

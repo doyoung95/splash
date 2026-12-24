@@ -796,12 +796,12 @@ protected:
         layers.addPrefillExperts(steps[at], index);
       }
       // Leave space for display work between long prefill layers on Apple7/8.
-      // A decode step's layers split too, unless SPLASH_DECODE_LAYER_SPLIT=0
-      // (a measurement switch): the break orders nothing, and Apple9+ runs
-      // every step without it.
+      // A decode step's layers split only with SPLASH_DECODE_LAYER_SPLIT=1:
+      // the break orders nothing, and without it a step of 2 to 8 rows took
+      // 1.0-1.8 ms less on a 16-core M1 Pro (Qwen4-35B-A3B).
       static const bool splitDecode = [] {
         const char *set = std::getenv("SPLASH_DECODE_LAYER_SPLIT");
-        return !set || std::string_view(set) != "0";
+        return set && std::string_view(set) == "1";
       }();
       if (operators_.calibration().simdgroupMma && index + 1 < range.end && (splitDecode || !steps.front().decode))
         steps.front().graph.split();
