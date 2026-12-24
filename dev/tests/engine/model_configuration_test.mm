@@ -26,6 +26,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <initializer_list>
 #include <iostream>
@@ -305,9 +306,15 @@ void testFamilies(const std::filesystem::path &fixtures) {
     SourceModel qwen4 = mlxModel(fixtures, "qwen4-35b-a3b");
     qwen4.config = text(fixtures / "qwen4-35b-a3b" / file);
     if (source == model::TargetSource::Gguf) qwen4 = qwen4.with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
+    // A GGUF's head loads in the order of its draft's common tokens, unless
+    // the variable turns that off.
+    setenv("SPLASH_DRAFT_COMMON_VOCABULARY", "0", 1);
+    const model::ModelDescriptor off = inspect(qwen4);
+    require(std::get<model::Qwen4ExpLayout>(off.target) == model::kQwen4_35BLayout,
+            std::string("Qwen4-35B-A3B's ") + file + " kept the common draft vocabulary turned off");
+    unsetenv("SPLASH_DRAFT_COMMON_VOCABULARY");
     const model::ModelDescriptor descriptor = inspect(qwen4);
     const auto *layout = std::get_if<model::Qwen4ExpLayout>(&descriptor.target);
-    // A GGUF's head loads in the order of its draft's common tokens.
     model::Qwen4ExpLayout expected = model::kQwen4_35BLayout;
     expected.commonDraftVocabulary = source == model::TargetSource::Gguf;
     require(layout && *layout == expected && descriptor.targetSource == source &&
