@@ -34,6 +34,7 @@
 #include "TestChecks.hpp"
 #include "TestLanes.hpp"
 #include "metal/MetalBackend.hpp"
+#include "model/QwenDraftHead.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/LaneRows.hpp"
@@ -58,6 +59,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <tuple>
 #include <vector>
 
@@ -3519,12 +3521,28 @@ struct TreeTargets final {
   std::vector<Children> second;
 };
 
-TreeTargets treeTargets(uint32_t vocabulary, const SamplingPolicy &policy, bool peaked, Random &random) {
+// Trades logits so that a row's likeliest tokens lie by turns outside the
+// common tokens of `order`, the very likeliest first, and within them.
+void alternateCommon(std::vector<float> &row, const DraftHeadOrder &order, Random &random) {
+  const auto common = [&](uint32_t token) { return order.common.holds(order.tokens[token]); };
+  const std::vector<uint32_t> best = referenceBest(row.data(), uint32_t(row.size()), 24);
+  for (uint32_t rank = 0; rank < best.size(); ++rank) {
+    if (common(best[rank]) == (rank % 2 == 1)) continue;
+    uint32_t other = 0;
+    do other = 3 + random.next() % uint32_t(row.size() - 3);
+    while (common(other) != (rank % 2 == 1) || row[other] > 0.0F);
+    std::swap(row[best[rank]], row[other]);
+  }
+}
+
+TreeTargets treeTargets(uint32_t vocabulary, const SamplingPolicy &policy, bool peaked, Random &random,
+                        const DraftHeadOrder *order = nullptr) {
   TreeTargets t;
   t.anchor.resize(vocabulary);
   t.leaf.resize(vocabulary);
   fillRow(t.anchor.data(), vocabulary, random);
   fillRow(t.leaf.data(), vocabulary, random);
+  if (order) alternateCommon(t.anchor, *order, random);
   t.root = referenceDistribution(t.anchor.data(), vocabulary, policy);
   require(t.root.ambiguousMass == 0.0, "the test's anchor is ambiguous");
   std::vector<uint32_t> ids = referenceBest(t.anchor.data(), vocabulary, 6);
@@ -3542,6 +3560,7 @@ TreeTargets treeTargets(uint32_t vocabulary, const SamplingPolicy &policy, bool 
   t.childLogits.assign(kCandidates, std::vector<float>(vocabulary));
   for (uint32_t i = 0; i < kCandidates; ++i) {
     fillRow(t.childLogits[i].data(), vocabulary, random);
+    if (order) alternateCommon(t.childLogits[i], *order, random);
     t.childTargets.push_back(referenceDistribution(t.childLogits[i].data(), vocabulary, policy));
     require(t.childTargets.back().ambiguousMass == 0.0, "the test's child is ambiguous");
   }
@@ -3848,8 +3867,23 @@ void childTestsUnderAFloor(MetalBackend &backend, const SamplingPolicy &policy, 
 // four children walked 443 to 902 times), at which a correct sampler fails
 // one with probability 4.7e-4 (the chi-square tail past nu + 5 sqrt(2 nu)),
 // all five below 2.4e-3; the seeds are fixed, so a passing run repeats.
-void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &policy) {
-  constexpr uint32_t vocabulary = 1003, kRuns = 1500, kTreeRows = 3, kProposals = SPLASH_DRAFT_PROPOSAL_TOKENS;
+//
+// With `head`, over the production vocabulary: the draft's head keeps its rows
+// in the tokens' order, in that of its common tokens (qwenDraftHeadOrder), or
+// computes the common rows alone. Its draft would propose the target's
+// likeliest token, which no common row holds, so the common draft's q is 0
+// there and its 16 candidates' alone sum to 1. Unnormalized is the common draft
+// whose q keeps the whole vocabulary's scale, which must move the selections
+// off the target's. `report` prints each check.
+enum class DraftHead { Tokens, Ordered, Common, Unnormalized };
+void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &policy,
+                                   std::optional<DraftHead> head = std::nullopt, uint32_t kRuns = 1500,
+                                   bool report = false) {
+  constexpr uint32_t kTreeRows = 3, kProposals = SPLASH_DRAFT_PROPOSAL_TOKENS;
+  const uint32_t vocabulary = head ? 248320 : 1003;
+  const DraftHeadOrder *production = head ? &splash::model::qwenDraftHeadOrder() : nullptr;
+  const DraftHeadOrder *order = head && *head != DraftHead::Tokens ? production : nullptr;
+  const DraftVocabulary subset = head && *head >= DraftHead::Common ? production->common : DraftVocabulary{};
   constexpr uint32_t kRank = SPLASH_DRAFT_SELECTOR_RANK;
   Sampling sampling(vocabulary);
   const DraftSelector selector(vocabulary);
@@ -3858,7 +3892,7 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
   const std::array<uint32_t, kLanes> tableRows{};
   const std::vector<SamplingPolicy> policies(kLanes, policy);
   Random random(0x73656c64);
-  const TreeTargets t = treeTargets(vocabulary, policy, false, random);
+  const TreeTargets t = treeTargets(vocabulary, policy, false, random, production);
   // The draft's rows: at position 0 the anchor's candidates at their draft
   // probabilities, at position 1 the children's shared ones at the first
   // child's, every other token far below. bf16 edge factors of 0.1 at most,
@@ -3899,11 +3933,24 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
   const DraftCodebooks codebooks{bfloat(uint64_t{vocabulary} * kRank), bfloat(uint64_t{vocabulary} * kRank)};
   auto *draft = static_cast<float *>(trees.logits.contents());
   std::fill_n(draft, uint64_t{kLanes} * kProposals * vocabulary, -30.0F);
+  const uint32_t stride = subset == DraftVocabulary{} ? vocabulary : subset.columns(vocabulary);
+  double draftMass = 0.0; // the anchor's draft mass on the tokens the head computes
   for (uint32_t lane = 0; lane < kLanes; ++lane)
-    for (uint32_t i = 0; i < kCandidates; ++i) {
-      draft[uint64_t{lane} * kProposals * vocabulary + t.first.ids[i]] = std::log(float(t.first.q[i]));
-      draft[(uint64_t{lane} * kProposals + 1) * vocabulary + t.second[0].ids[i]] = std::log(float(t.second[0].q[i]));
-    }
+    for (uint32_t i = 0; i < kCandidates; ++i)
+      for (const auto &[position, child] : {std::pair{0U, &t.first}, std::pair{1U, &t.second[0]}}) {
+        uint32_t column = order ? order->tokens[child->ids[i]] : child->ids[i];
+        if (stride != vocabulary) {
+          if (!subset.holds(column)) continue;
+          column -= column < subset.leading ? 0 : subset.trailing - subset.leading;
+        }
+        draft[(uint64_t{lane} * kProposals + position) * stride + column] = std::log(float(child->q[i]));
+        if (lane == 0 && position == 0) draftMass += child->q[i];
+      }
+  DraftLogits logitsLayout = DraftLogits::of(subset, vocabulary, stride, kLanes);
+  if (order) {
+    logitsLayout.order = allocate(backend, uint64_t{vocabulary} * sizeof(uint32_t));
+    std::memcpy(logitsLayout.order.contents(), order->tokens.data(), logitsLayout.order.sizeBytes());
+  }
   const StepRows step{kLanes, kLanes * kTreeRows, kNarrowLaneRows};
   std::array<uint32_t, kLanes> limits{};
   limits.fill(step.laneCap);
@@ -3918,16 +3965,19 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
   };
   std::vector<uint32_t> anchorCounts(vocabulary, 0);
   std::vector<std::vector<uint32_t>> childCounts(kCandidates, std::vector<uint32_t>(vocabulary, 0));
+  std::vector<const std::vector<float> *> placed(batch.rows, nullptr);
   for (uint32_t run = 0; run < kRuns; ++run) {
     std::vector<DraftTreeLane> lanes;
     for (uint32_t lane = 0; lane < kLanes; ++lane)
       lanes.push_back({7, 2, 0, 3, DraftCalibration{}, policy.temperature,
                        uint64_t{random.next()} << 32 | random.next()});
     CommandGraph layout;
-    selector.add(layout, trees, codebooks, DraftLogits::of({}, vocabulary, vocabulary, kLanes), lanes,
-                 SPLASH_DRAFT_SAMPLING_MOST_SHARDS);
+    selector.add(layout, trees, codebooks, logitsLayout, lanes, SPLASH_DRAFT_SAMPLING_MOST_SHARDS);
     DraftSelector::addVerifyRows(layout, trees, step);
     static_cast<void>(backend.submitCommandAsync(layout.dispatches()).wait());
+    if (head == DraftHead::Unnormalized)
+      for (float &q : std::span(static_cast<float *>(trees.treeNext.contents()), uint64_t{kLanes} * kBlock * kCandidates))
+        q *= float(draftMass);
     // Each row's logits: its tree row's, the anchor's, a child's or a
     // grandchild's.
     for (uint32_t lane = 0; lane < kLanes; ++lane) {
@@ -3937,7 +3987,9 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
         const std::vector<float> &logits = rows[row].depth == 0   ? t.anchor
                                            : rows[row].depth == 1 ? t.childLogits[indexOf(tokens[row])]
                                                                   : t.leaf;
-        std::copy(logits.begin(), logits.end(), batch.row(laneRows[lane].first + at));
+        const uint32_t to = laneRows[lane].first + at;
+        if (std::exchange(placed[to], &logits) != &logits)
+          std::copy(logits.begin(), logits.end(), batch.row(to));
       }
     }
     for (uint32_t uniform = 0; uniform < kLanes * kUniforms; ++uniform)
@@ -3955,16 +4007,30 @@ void childTestsOfTheSelectorsDraws(MetalBackend &backend, const SamplingPolicy &
         ++childCounts[indexOf(kept[0])][kept[1]];
     }
   }
-  const std::string variant = "the selector's draws at temperature " + std::to_string(policy.temperature) + ": ";
+  const std::string variant = "the selector's draws at temperature " + std::to_string(policy.temperature) +
+                              (head ? ", head " + std::to_string(int(*head)) : "") + ": ";
   std::string text;
-  require(followsDistribution(anchorCounts, t.root.probabilities, variant + "the anchor's selections", text),
-          variant + "the anchor's selections: " + text);
+  const bool follows = followsDistribution(anchorCounts, t.root.probabilities, variant + "the anchor's selections", text);
+  if (report) {
+    double outside = 0.0;
+    for (uint32_t token = 0; token < vocabulary; ++token)
+      if (!production->common.holds(production->tokens[token])) outside += t.root.probabilities[token];
+    std::cout << variant << "anchor " << text << ", " << kRuns * kLanes << " draws, target mass outside the common tokens "
+              << outside << ", draft mass within " << draftMass << std::endl;
+  }
+  if (head == DraftHead::Unnormalized) {
+    require(!follows, variant + "an unnormalized q passed: " + text);
+    return;
+  }
+  require(follows, variant + "the anchor's selections: " + text);
   uint32_t children = 0;
   for (uint32_t i = 0; i < kCandidates; ++i) {
     if (std::accumulate(childCounts[i].begin(), childCounts[i].end(), 0U) < 300)
       continue;
     const std::string label = variant + "child " + std::to_string(i) + "'s selections";
-    require(followsDistribution(childCounts[i], t.childTargets[i].probabilities, label, text), label + ": " + text);
+    const bool childFollows = followsDistribution(childCounts[i], t.childTargets[i].probabilities, label, text);
+    if (report) std::cout << variant << "child " << i << " " << text << std::endl;
+    require(childFollows, label + ": " + text);
     ++children;
   }
   require(children >= 2, variant + "too few children were walked to check their selections");
@@ -4093,8 +4159,18 @@ void penaltyLifecycle() {
 int main(int argc, char **argv) {
   std::string stage = "setup";
   try {
-    if (argc != 2)
-      throw std::invalid_argument("usage: target-sampling METALLIB");
+    if (argc != 2 && argc != 3)
+      throw std::invalid_argument("usage: target-sampling METALLIB [RUNS], RUNS of a draw a lane for the draft heads' checks alone");
+    const auto draftHeads = [&](MetalBackend &backend, uint32_t runs, bool report) {
+      for (const DraftHead head : {DraftHead::Tokens, DraftHead::Ordered, DraftHead::Common, DraftHead::Unnormalized})
+        childTestsOfTheSelectorsDraws(backend, SamplingPolicy{20, 1.0F, 0.95F}, head, runs, report);
+    };
+    if (argc == 3) {
+      stage = "child tests of the draft heads' draws";
+      MetalBackend backend(argv[1]);
+      draftHeads(backend, uint32_t(std::stoul(argv[2])), true);
+      return 0;
+    }
     stage = "penalty words";
     penaltyWords();
     stage = "penalty lifecycle";
@@ -4151,6 +4227,8 @@ int main(int argc, char **argv) {
     childTestsUnderAFloor(backend, SamplingPolicy{20, 1.0F, 0.95F}, true);
     stage = "child tests of the selector's own draws";
     childTestsOfTheSelectorsDraws(backend, SamplingPolicy{20, 0.7F, 0.95F});
+    stage = "child tests of the draft heads' draws";
+    draftHeads(backend, 100, false);
     for (const uint32_t vocabulary : {1003U, 248320U}) {
       uint32_t changedSelections = 0;
       for (const uint32_t lanes : checkedLanes(kLanes)) {
