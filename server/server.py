@@ -503,6 +503,18 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self._unread_body = length - len(payload)
             self.connection.settimeout(HTTP_IO_TIMEOUT)
         try:
+            # An object, array or number takes up to 96 bytes once parsed, so
+            # JSON made mostly of them is charged for them, not its length.
+            values = 64 * sum(map(payload.count, (b",", b":", b"[", b"{")))
+            if values > self.server.request_bodies.capacity:
+                raise APIError(
+                    413,
+                    "request body holds more JSON values than the server's "
+                    "shared input budget (--max-request-size)",
+                    "request_too_large",
+                )
+            if values > length:
+                self._body_reservation.grow(values - length)
             text = payload.decode(json.detect_encoding(payload), "surrogatepass")
             payload.clear()
             body = json_codec.loads(text)
@@ -1188,7 +1200,10 @@ class FrontendServer(HTTPServer):
             raise ValueError("max_request_bytes must be a positive integer")
         self.max_request_bytes = max_request_bytes
         self.request_bodies = HttpAdmission(
-            max(DEFAULT_REQUEST_BODY_BUDGET, 2 * max_request_bytes)
+            min(
+                4 * max_request_bytes,
+                max(DEFAULT_REQUEST_BODY_BUDGET, 2 * max_request_bytes),
+            )
         )
         self.api_key = api_key
         self.webui = webui

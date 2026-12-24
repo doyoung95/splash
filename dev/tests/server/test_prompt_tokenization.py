@@ -131,6 +131,61 @@ class PromptTokenizationTests(unittest.TestCase):
             self.assert_encoding("abcdefHello" + marker, cache, 3)
             self.assertEqual(cache.stats()["hits"], hits)
 
+    def test_an_unbroken_text_past_the_context_encodes_in_slices(self):
+        self.tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(QWEN35_PATTERN), "isolated"),
+                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+            ]
+        )
+        marker = QWEN.message_boundary
+        context = 8192
+        encoded = []
+
+        def recorder(backend):
+            def encode_batch_fast(texts, **options):
+                encoded.append(sum(map(len, texts)))
+                return backend.encode_batch_fast(texts, **options)
+
+            return mock.Mock(wraps=backend, encode_batch_fast=encode_batch_fast)
+
+        with (
+            mock.patch("server.tokenization._SEGMENT_CHARS", 256),
+            mock.patch("server.tokenization._BATCH_CHARS", 512),
+        ):
+            for text, fits in (
+                # No cut in either: one the context holds keeps its exact IDs.
+                ("!a" * 2500, True),
+                ("!a" * 20000, False),
+            ):
+                cache = PromptTokenizer(self.tokenizer, marker, context, 1)
+                self.assertTrue(cache._segmentable)
+                cache._plain = recorder(cache._plain)
+                exact = self.tokenizer(text, add_special_tokens=False)["input_ids"]
+                with mock.patch.object(
+                    cache,
+                    "_fast_backend",
+                    return_value=recorder(self.tokenizer.backend_tokenizer),
+                ):
+                    for ids in (
+                        cache.raw_ids(text),
+                        cache.raw_ids(text, add_special_tokens=True),
+                        cache.tokens(cache.quote(marker) + text)[-len(exact) :],
+                    ):
+                        with self.subTest(fits=fits):
+                            if fits:
+                                self.assertSequenceEqual(ids, exact)
+                            else:
+                                self.assertGreater(len(ids), context)
+                                self.assertAlmostEqual(
+                                    len(ids), len(exact), delta=len(exact) // 50
+                                )
+                if not fits:
+                    self.assertLessEqual(max(encoded), 256)
+                encoded.clear()
+                cache.encode(text + marker)
+                self.assertEqual(cache.stats()["entries"], int(fits))
+
     def test_segments_require_independent_boundaries(self):
         for pattern, added in (
             ("a b", None),

@@ -252,7 +252,8 @@ def _expert_count(low, high, zero=False):
             count = -1
         if not (low <= count <= high or (zero and count == 0)):
             raise argparse.ArgumentTypeError(
-                f"must be a whole number from {low} to {high}" + (" or 0" if zero else "")
+                f"must be a whole number from {low} to {high}"
+                + (" or 0" if zero else "")
             )
         return count
 
@@ -1264,7 +1265,8 @@ SERVE_OPTIONS = (
             default=DEFAULT_MAX_REQUEST_BYTES,
             metavar="SIZE",
             help="maximum HTTP request body size, e.g. 128M (default: 128M); "
-            "shared input budget is max(512M, twice this limit)",
+            "shared input budget is max(512M, twice this limit), at most four "
+            "times it",
         ),
     ),
     ServeOption(

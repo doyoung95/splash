@@ -149,6 +149,26 @@ class HttpBodyBudgetTests(unittest.TestCase):
                     (400, "invalid JSON request body"),
                 )
 
+    def test_json_values_are_charged_for_the_memory_they_take(self):
+        limit = 4096
+        harness = self.harness(max_request_bytes=limit)
+        # A limit below the default bounds the shared budget with it.
+        self.assertEqual(harness.server.request_bodies.capacity, 4 * limit)
+        self.assertEqual(
+            self.harness().server.request_bodies.capacity,
+            api.DEFAULT_REQUEST_BODY_BUDGET,
+        )
+        body = fixtures.chat_body(ignored=[[]] * 600)
+        status, _, payload = harness.request("POST", "/tokenize", body)
+        self.assertEqual(status, 413, payload)
+        self.assertIn(b"more JSON values", payload)
+        self.wait_bytes(harness, 0)
+        # The same bytes as text pass, and so does a body of fewer values.
+        for body in ({"content": "x" * 3000}, {"content": "a", "ignored": [[]] * 50}):
+            status, _, payload = harness.request("POST", "/tokenize", body)
+            self.assertEqual(status, 200, payload)
+        self.wait_bytes(harness, 0)
+
     def test_shared_budget_rejects_before_reading_and_recovers_on_disconnect(self):
         with mock.patch.object(api, "DEFAULT_REQUEST_BODY_BUDGET", 256):
             harness = self.harness(max_request_bytes=128, queue_size=16)

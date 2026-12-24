@@ -164,6 +164,10 @@ def _rest_pattern(rests):
 # allocations a long-lived server leaves resident between prompts.
 _SEGMENT_CHARS = 32 * 1024
 _SEGMENT_END = re.compile(r"\w(?= )|\n(?=\w)")
+# The encoder holds about 270 bytes a token until its call returns, so a run
+# without a _SEGMENT_END longer than this (minified code, base64) is counted a
+# slice at a time first, and texts of more in all never share one batch.
+_BATCH_CHARS = 64 * 1024
 
 
 def _segmentable(backend, added):
@@ -192,7 +196,7 @@ def _segmentable(backend, added):
     )
 
 
-def _segments(backend, text, begin=0):
+def _segments(backend, text, context, begin=0):
     # Neither NFC nor a split spans these boundaries. In all three
     # profiles a space after a word can belong to the next piece, so keep
     # it on the right. A newline before a word can end the preceding piece.
@@ -200,15 +204,33 @@ def _segments(backend, text, begin=0):
         cut = _SEGMENT_END.search(text, begin + _SEGMENT_CHARS)
         end = cut.end() if cut else len(text)
         part = text[begin:end]
-        yield end, backend.encode_batch_fast([part], add_special_tokens=False)[0].ids
+        yield end, _part_ids(backend, part, context)
         if not cut:
             return
         begin = end
 
 
-def _segment_ids(backend, text):
+def _part_ids(backend, part, context):
+    """The IDs of `part`. One that by itself passes `context` tokens, an
+    eighth more for the cuts' own, no request can use: it keeps the IDs of its
+    slices, close enough for the count its refusal names."""
+
+    def encode(text):
+        return backend.encode_batch_fast([text], add_special_tokens=False)[0].ids
+
+    if len(part) > _BATCH_CHARS:
+        ids = array("I")
+        for begin in range(0, len(part), _SEGMENT_CHARS):
+            ids.extend(encode(part[begin : begin + _SEGMENT_CHARS]))
+        if len(ids) > context + context // 8:
+            return ids
+        del ids
+    return encode(part)
+
+
+def _segment_ids(backend, text, context):
     ids = []
-    for _, piece in _segments(backend, text):
+    for _, piece in _segments(backend, text, context):
         ids.extend(piece)
     return ids
 
@@ -265,6 +287,7 @@ class PromptTokenizer:
     def __init__(self, tokenizer, marker, max_context, lanes, *, quote_literals=()):
         self.tokenizer = tokenizer
         self.marker = marker
+        self.max_context = max_context
         self.added = added_tokens(tokenizer)
         backend = tokenizer.backend_tokenizer
         # Whether the tokenizer finds its added tokens as their literal text
@@ -367,10 +390,12 @@ class PromptTokenizer:
         if backend is not None:
             if (
                 self._segmentable
-                and not add_special_tokens
+                and not (
+                    add_special_tokens and backend.num_special_tokens_to_add(False)
+                )
                 and len(text) > _SEGMENT_CHARS
             ):
-                return _segment_ids(backend, text)
+                return _segment_ids(backend, text, self.max_context)
             return backend.encode_batch_fast(
                 [text], add_special_tokens=add_special_tokens
             )[0].ids
@@ -379,13 +404,15 @@ class PromptTokenizer:
     def _plain_ids(self, texts):
         # Preserve one batch for the short runs between template tokens.
         limit = _SEGMENT_CHARS if self._segmentable else sys.maxsize
+        if self._segmentable and sum(map(len, texts)) > _BATCH_CHARS:
+            limit = 0
         short = [text for text in texts if len(text) <= limit]
         batch = iter(self._plain.encode_batch_fast(short, add_special_tokens=False))
         for text in texts:
             if len(text) <= limit:
                 yield next(batch).ids
             else:
-                yield _segment_ids(self._plain, text)
+                yield _segment_ids(self._plain, text, self.max_context)
 
     def tokens(self, text):
         """The tokens of `text`, a rendered prompt or a part of one that
@@ -498,7 +525,10 @@ class PromptTokenizer:
             # inside a message leaves a cut there too, where its tokens end.
             pieces = (
                 _segments(
-                    self.tokenizer.backend_tokenizer, tokenizable(prefix), reused_chars
+                    self.tokenizer.backend_tokenizer,
+                    tokenizable(prefix),
+                    self.max_context,
+                    reused_chars,
                 )
                 if segmented and boundary - reused_chars > _SEGMENT_CHARS
                 else [(boundary, self.tokens(prefix[reused_chars:]))]
@@ -524,7 +554,10 @@ class PromptTokenizer:
             entry = (array("I", tokens), char_ends, token_ends)
             size = sys.getsizeof(prefix) + sys.getsizeof(entry)
             size += sum(map(sys.getsizeof, entry))
-            if size <= self.entries.budget_bytes:
+            # Past the context the IDs of a long text may be its slices'
+            # (_part_ids), which no later prompt may reuse.
+            exact = len(prefix) <= _BATCH_CHARS or len(tokens) <= self.max_context
+            if exact and size <= self.entries.budget_bytes:
                 with self.lock:
                     # An extension replaces the prompt it extends, whose
                     # message ends it holds; a branch keeps its own.

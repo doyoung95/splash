@@ -248,13 +248,16 @@ a prompt reuses and keeps is that salt's.
 
 HTTP request bodies need a `Content-Length` and are limited to 128 MiB;
 `serve --max-request-size 256M` overrides this. Concurrent input bytes share a
-budget of at least 512 MiB (or twice the request limit), including retained
+budget of at least 512 MiB (or twice the request limit), but at most four
+times the request limit, including retained
 generation inputs and the image data URLs needed to start or resume a request.
 These URLs stay charged while the request holds them. An image decode already
 in progress can hold them past cancellation. The budget covers input bytes.
 Large ASCII/base64 strings can use roughly twice their encoded size during
-JSON parsing alone. Decoded images and object-heavy JSON need additional memory.
-Oversized requests return 413; exhausted ingress capacity returns 503. Image and
+JSON parsing alone. Decoded images need additional memory. JSON made mostly of
+values rather than text is charged 64 bytes for each comma, colon and opening
+bracket instead of its length, and returns 413 where that alone passes the
+budget. Oversized requests return 413; exhausted ingress capacity returns 503. Image and
 model context limits apply independently. Stored Responses history is charged
 before decoding. Uploads allow 30 seconds of inactivity; total upload time is
 limited to 30 seconds plus the body size at 512 KiB/s (286 seconds for 128 MiB),
