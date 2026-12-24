@@ -3,6 +3,7 @@ import random
 import unicodedata
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -438,7 +439,7 @@ class PromptTokenizationTests(unittest.TestCase):
         )
         self.assertTrue(
             all(
-                len(call.args[0]) < self.cache.MIN_PREFIX_CHARS
+                len(call.args[0]) < 4096
                 for call in encode.call_args_list
             )
         )
@@ -543,8 +544,8 @@ class PromptTokenizationTests(unittest.TestCase):
         self.assertEqual((cache.stats()["hits"], cache.stats()["entries"]), (1, 1))
 
     def test_prompts_kept_follow_the_lanes(self):
-        # Four a lane: the default's four lanes keep 16, 64 lanes 256.
-        for lanes, capacity in ((1, 4), (4, 16), (64, 256)):
+        # Sixteen a lane: the default's four lanes keep 64, 64 lanes 1024.
+        for lanes, capacity in ((1, 16), (4, 64), (64, 1024)):
             cache = PromptTokenizer(
                 self.tokenizer, QWEN.message_boundary, NATIVE_CONTEXT, lanes
             )
@@ -599,15 +600,12 @@ class PromptTokenizationTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             self.tokenizer("Hello \ud83d world", add_special_tokens=False)
 
-    def test_short_prompts_and_missing_boundary_bypass_cache(self):
-        for text in (
-            "",
-            "small<|im_end|>tail",
-            "text " * 2000,
-            "x" * 5000 + "<|im_end",
-        ):
+    def test_a_missing_boundary_bypasses_the_cache_and_a_short_prompt_does_not(self):
+        for text in ("", "text " * 2000, "x" * 5000 + "<|im_end"):
             self.assert_encoding(text)
         self.assertEqual(self.cache.stats()["entries"], 0)
+        self.assert_encoding("small<|im_end|>tail")
+        self.assertEqual(self.cache.stats()["entries"], 1)
 
     def test_a_marker_inside_another_added_token_is_no_boundary(self):
         t = tokenizer()
@@ -829,12 +827,20 @@ class ReplyTokensTests(HarnessTestCase):
         )
         self.tokenizer.chat_template = QWEN4_TEMPLATE.read_text()
         self.end = self.tokenizer.convert_tokens_to_ids("<|im_end|>")
+        self.close = self.tokenizer.convert_tokens_to_ids("</think>")
+        # The server tells by this token whether a cut reply was still thinking.
+        self.chat_format = replace(QWEN, think_end_id=self.close)
 
     def turns(self, path, reply, *, edit=None, salts=(None, None), **plan):
         """The prompt tokens of a request the model answers with `reply`, and
         of the next, which sends that answer back with a tool's result."""
         runtime = FakeRuntime(Plan([reply], **plan))
-        app = self.harness(runtime, tokenizer=self.tokenizer, max_context=32768)
+        app = self.harness(
+            runtime,
+            tokenizer=self.tokenizer,
+            max_context=32768,
+            chat_format=self.chat_format,
+        )
         user = {"role": "user", "content": self.HEAD}
         body = {"model": "test-model", "max_tokens": 2048}
         items = [user]
@@ -920,12 +926,39 @@ class ReplyTokensTests(HarnessTestCase):
             ("trimmed", "\nHello world!</think>Hello", {}),
             ("another salt", written, {"salts": ("a", "b")}),
             ("salt, then none", written, {"salts": ("a", None)}),
-            ("cut", written, {"reason": "length"}),
         ):
             with self.subTest(name):
                 reply = spelled(self.tokenizer, text)
                 _, second = self.turns(chat, reply, **options)
                 self.assertEqual(second, self.canonical(second))
+
+    def test_a_reply_the_output_limit_cut_is_kept(self):
+        chat = "/v1/chat/completions"
+        for name, text, closed in (
+            ("answer", "Hello world!</think>Hello wor", []),
+            ("thinking", "Hello wor", [self.close]),
+        ):
+            with self.subTest(name):
+                reply = spelled(self.tokenizer, text)
+                first, second = self.turns(chat, reply, reason="length")
+                kept = first + reply + closed + [self.end]
+                self.assertEqual(second[: len(kept)], kept)
+
+    def test_a_reply_cut_inside_a_character_is_not_kept(self):
+        t = self.tokenizer
+        half = t("あ", add_special_tokens=False)["input_ids"][:1]
+        for text in ("Hello</think>Hello", "Hello"):
+            with self.subTest(text):
+                reply = spelled(t, text) + half
+                _, second = self.turns("/v1/chat/completions", reply, reason="length")
+                self.assertEqual(second, self.canonical(second))
+
+    def test_a_short_prompt_keeps_its_reply(self):
+        self.HEAD = "Hello"
+        reply = spelled(self.tokenizer, "Hello world!</think>Hello world!")
+        first, second = self.turns("/v1/chat/completions", reply)
+        kept = first + reply + [self.end]
+        self.assertEqual(second[: len(kept)], kept)
 
     def test_a_reply_a_stop_sequence_ended_is_not_kept(self):
         self.extra = {"stop": ["world"]}
@@ -985,10 +1018,10 @@ class ReplyTokensTests(HarnessTestCase):
 
 class ServedLanesTests(HarnessTestCase):
     def test_a_server_keeps_prompts_for_the_lanes_its_engine_announces(self):
-        # The server sizes the cache by the lanes of its engine's Ready, four
-        # prompts a lane, and /status reports it: 16 for the default's four
-        # lanes and 256 for 64.
-        for lanes, capacity in ((4, 16), (64, 256)):
+        # The server sizes the cache by the lanes of its engine's Ready, 16
+        # prompts a lane, and /status reports it: 64 for the default's four
+        # lanes and 1024 for 64.
+        for lanes, capacity in ((4, 64), (64, 1024)):
             with self.subTest(lanes=lanes):
                 harness = self.harness(lanes=lanes)
                 status, _, payload = harness.request("GET", "/status")

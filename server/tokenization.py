@@ -267,14 +267,18 @@ class PromptTokenizer:
     counts, would otherwise tell it whether another salt's conversation
     holds the messages it sends."""
 
-    MIN_PREFIX_CHARS = 4096
+    # A short prompt is kept too: its reply may spell tokens its text does not
+    # encode to, whose KV and state a next prompt can only then resume from.
+    MIN_PREFIX_CHARS = 1
     # A conversation keeps one prompt, its newest, and each branch of it its
     # own, so the count bounds the conversations whose next turn reuses it,
     # and agents interleave more of them than there are lanes: with one a
     # lane, 4 in all, eight coding agents on 4 lanes reused 6% of their
     # 44K-token prompts, each miss encoding one in 27 ms; with four a lane,
-    # 16 in all, every turn found its prompt, 1.8 ms a request.
-    LANE_PROMPTS = 4
+    # 16 in all, every turn found its prompt, 1.8 ms a request. Short prompts
+    # count too, and one lane serves a conversation between an agent's side
+    # requests: a lane keeps 16.
+    LANE_PROMPTS = 16
     # The storage, which bounds the memory however many prompts and lanes it
     # holds: at a 128K context it keeps about 30 agents' 44K-token prompts
     # (about 9 bytes a token of ASCII text), so past seven lanes of such

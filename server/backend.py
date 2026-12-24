@@ -1835,13 +1835,6 @@ class NativeBackend:
                 # check, and its last mask may still be computing.
                 job.constraint.finish()
             state.streamer.end()
-            # Before the client hears of the end and can send its next turn.
-            if (
-                job.keep_reply is not None
-                and done.reason == wire.FinishReason.STOP
-                and state.streamer.stop_sequence is None
-            ):
-                job.keep_reply(state.streamer.token_ids, state.streamer.text)
             job.reasoning_tokens = state.streamer.count_reasoning_tokens(
                 job.chat_format, job.thinking, job.may_call_tools, job.answering
             )
@@ -1853,6 +1846,18 @@ class NativeBackend:
                     job.chat_format, job.thinking, job.may_call_tools, job.answering
                 )
             )
+            # Before the client hears of the end and can send its next turn.
+            if (
+                job.keep_reply is not None
+                and done.reason != wire.FinishReason.CANCELLED
+                and stop_sequence is None
+            ):
+                ids, text = state.streamer.token_ids, state.streamer.text
+                if job.thinking_open_at_length:
+                    # The template closes the thinking the limit cut.
+                    ids = [*ids, job.chat_format.think_end_id]
+                    text += job.chat_format.think_close
+                job.keep_reply(ids, text)
             result = NativeResult(
                 reason=(
                     "stop"
