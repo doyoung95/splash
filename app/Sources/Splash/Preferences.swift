@@ -573,6 +573,30 @@ extension LaunchOption {
             section: .memory, kind: .choice(standard: "Off", choices: [("on", "On")], custom: nil),
             requires: [Requirement("Choose Auto or a size for “Expert cache”.") { $0["--expert-memory"] != "off" }]),
         LaunchOption(
+            flag: "--expert-keep", title: "Experts per token",
+            help: "How many of a token’s eight best experts a MoE model whose experts stream computes. Fewer read less from the SSD and change answers. For the model’s own routing, choose 8 here and Off for “Expert reference”.",
+            section: .memory, kind: .choice(standard: "4", choices: ["1", "2", "3", "5", "6", "7", "8"].map { ($0, $0) }, custom: nil)),
+        LaunchOption(
+            flag: "--expert-reference", title: "Expert reference",
+            help: "How many of a token’s best experts its kept ones are weighed against. Off weighs them against each other alone.",
+            section: .memory, kind: .choice(standard: "8", choices: [("0", "Off"), ("16", "16"), ("32", "32"), ("64", "64")], custom: nil)),
+        LaunchOption(
+            flag: "--expert-free-resident", title: "Keep experts in memory",
+            help: "A token also uses those of its eight best experts that are already in memory, which cost no read.",
+            section: .memory, kind: .choice(standard: "On", choices: [("off", "Off")], custom: nil)),
+        LaunchOption(
+            flag: "--expert-resident-bias", title: "Prefer experts in memory",
+            help: "Experimental: picks experts already in memory over others whose scores are within this share of the token’s range. It reads less from the SSD and changes answers.",
+            section: .memory,
+            kind: .choice(standard: "Off", choices: [], custom: Value(prompt: "0.05", message: "A number, 0 to 1.", parse: { text in
+                Double(text.trimmingCharacters(in: .whitespaces)).flatMap { (0...1).contains($0) ? String($0) : nil }
+            }))),
+        LaunchOption(
+            flag: "--expert-protect", title: "Experts always kept",
+            help: "Experimental: how many of a token’s best experts “Prefer experts in memory” never replaces.",
+            section: .memory, kind: .choice(standard: "1", choices: ["0", "2", "3", "4", "5", "6", "7", "8"].map { ($0, $0) }, custom: nil),
+            requires: [Requirement("Set “Prefer experts in memory”.") { $0["--expert-resident-bias"] != nil }]),
+        LaunchOption(
             flag: "--ple-memory", title: "PLE table",
             help: "Memory for the per-layer n-gram embedding table of Qwen3.8-Flash-Next and Qwen4-35B-A3B; the rest is read from the SSD. All loads the whole table: 11.5 GB for Qwen4-35B-A3B's 4-bit GGUF, 28.8 GB for Flash-Next's.",
             section: .memory, kind: .choice(standard: "Auto", choices: [("off", "All")], custom: size(example: "2G"))),
