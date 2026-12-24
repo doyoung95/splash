@@ -51,9 +51,11 @@ static_assert(sizeof(GDNPrefillParams) == 8,
 // The rows of a value head's state that a simdgroup of a scan in blocks
 // carries: those of matmul2d(16, 32, 16)'s destination on the neural
 // accelerators, of an 8 x 8 simdgroup matrix on the ALUs. A scan's grid is
-// the value heads' groups of that many rows, a simdgroup each.
+// the value heads' groups of that many rows, a simdgroup each; the simdgroups
+// of a threadgroup on the ALUs share its copy of the keys and queries.
 #define SPLASH_GDN_BLOCK_SCAN_STATE_ROWS 16u
 #define SPLASH_GDN_BLOCK_SCAN_ALU_STATE_ROWS 8u
+#define SPLASH_GDN_BLOCK_SCAN_ALU_SIMDGROUPS 8u
 
 // One value head's solution of a block. Over the block's tokens t, with S the
 // state before them, A_t the product of their decays to t and r_t = v_t -

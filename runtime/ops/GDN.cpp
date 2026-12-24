@@ -126,14 +126,18 @@ uint64_t stateBytes(const GdnShape &shape, GdnStateStrides strides, uint32_t lay
                       recurrentBytes(shape, strides.format));
 }
 
-// The state rows of a threadgroup of the scan in blocks: two simdgroups of
-// SPLASH_GDN_BLOCK_SCAN_STATE_ROWS (16) on the accelerators, four of
-// SPLASH_GDN_BLOCK_SCAN_ALU_STATE_ROWS (8) on the ALUs. There one of 16 takes
-// 2-4% longer over 2048 rows on a 12-core M6, a 16-core M5 Pro and a 32-core
-// M5 Max, and four as long as two within 1.2%.
+// The state rows of a threadgroup of the scan in blocks on the accelerators:
+// two simdgroups of SPLASH_GDN_BLOCK_SCAN_STATE_ROWS (16). On the ALUs it has
+// SPLASH_GDN_BLOCK_SCAN_ALU_SIMDGROUPS, which share its memory's copy of the
+// keys and queries. On a 16-core M1 Pro thirty layers of 32 value heads take
+// 85 ms so with the solve's products shared by two simdgroups, against 104 ms
+// where each simdgroup reads its own from DRAM and one takes the products
+// (1152 rows; 148 against 190 ms over 2048, 4.6 against 4.9 ms over 32).
+// Sixteen simdgroups take up to 1.3% longer, a single copy, loaded between two
+// barriers, 2% longer over 1152 rows and as long over 128 and fewer.
 constexpr uint32_t kBlockStateRows = 32;
-static_assert(kBlockStateRows % SPLASH_GDN_BLOCK_SCAN_STATE_ROWS == 0 &&
-                  kBlockStateRows % SPLASH_GDN_BLOCK_SCAN_ALU_STATE_ROWS == 0,
+constexpr uint32_t kBlockStateRowsAlu = SPLASH_GDN_BLOCK_SCAN_ALU_STATE_ROWS * SPLASH_GDN_BLOCK_SCAN_ALU_SIMDGROUPS;
+static_assert(kBlockStateRows % SPLASH_GDN_BLOCK_SCAN_STATE_ROWS == 0,
               "a threadgroup of the scan in blocks is whole simdgroups");
 
 // The blocks of a run of `rows` rows scanned in blocks, and where they go: the
@@ -258,11 +262,12 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
       const metal::MetalBuffer solutions = backend.view(scratch, 0, blocks.solutionBytes);
       graph.add(solve, {queries, keys, decay, beta, solutions}, params, {shape.keyHeads, blocks.count, 1},
                 {32 * (shape.valueHeads / shape.keyHeads), 1, 1});
+      const uint32_t stateRows = plan.accelerators ? kBlockStateRows : kBlockStateRowsAlu;
       const uint32_t simdgroupRows =
           plan.accelerators ? SPLASH_GDN_BLOCK_SCAN_STATE_ROWS : SPLASH_GDN_BLOCK_SCAN_ALU_STATE_ROWS;
       graph.add(scanBlocks, {queries, keys, values, solutions, recurrent, recurrentOut, recurrentRows}, params,
-                {uint64_t{shape.valueHeads} * shape.headDimension / kBlockStateRows, 1, 1},
-                {32 * kBlockStateRows / simdgroupRows, 1, 1});
+                {uint64_t{shape.valueHeads} * shape.headDimension / stateRows, 1, 1},
+                {32 * stateRows / simdgroupRows, 1, 1});
     } else {
       graph.add(scan, {queries, keys, values, decay, beta, recurrent, recurrentOut, recurrentRows}, params,
                 {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},

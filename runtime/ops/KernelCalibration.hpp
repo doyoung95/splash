@@ -1115,9 +1115,11 @@ inline constexpr DraftKernelCalibration kApple10Draft{.topThreadgroupsPerFourCor
 // Below 32 rows no GPU gains.
 inline constexpr GdnKernelCalibration kApple10Gdn{.ownCoreSimdgroups = 16, .prefillBlockRowsPerCore = 2};
 inline constexpr GdnKernelCalibration kApple9Gdn{.ownCoreSimdgroups = 8, .prefillBlockRowsPerCore = 2};
-// Apple7/8 have no table kernel of sixteen (gdn.metal's Table16F). They take
-// Apple9's block rows unmeasured: the blocks run on the ALUs'
-// simdgroup_matrix kernels (prefill/gdn_blocks_alu.metal).
+// Apple7/8 have no table kernel of sixteen (gdn.metal's Table16F). On a
+// 16-core M1 Pro the blocks, which run on the ALUs' simdgroup_matrix kernels
+// (prefill/gdn_blocks_alu.metal), take 8% more than by tokens over 32 rows
+// (0.34 ms over thirty layers), and 5, 20, 23, 25 and 26% less over 64, 128,
+// 256, 1152 and 2048.
 inline constexpr GdnKernelCalibration kApple7Gdn{.ownCoreSimdgroups = 8, .prefillBlockRowsPerCore = 2};
 
 // ---- Hyper-connection mix norm ------------------------------------------------
