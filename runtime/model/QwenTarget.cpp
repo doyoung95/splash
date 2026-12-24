@@ -387,22 +387,27 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const std::span<const kv::ChunkedPrefillParams> sequences = step.attentionSequences();
   const ops::AttentionRows rows = step.attentionRows(variant.windowTokens != 0);
   const ops::LaneTable &pageTables = step.pageTables[geometry_.kvLayout.blockPage(layer)];
-  linear.add(step.graph,
-             {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
-              .prepared = std::move(normalized)},
-             mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
-  // The q/k projection stores each row's key and value in its page slot.
-  ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
-                                     b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
-                                     geometry_.attentionQueryHeads, geometry_.kvLayout, variant);
+  const auto project = [&] {
+    linear.add(step.graph,
+               {.input = b.normalized, .output = b.fullPacked, .scratch = b.linearScratch,
+                .prepared = std::move(normalized)},
+               mixer.inputProjection, linear.plan(mixer.inputProjection, step.rows));
+    // The q/k projection stores each row's key and value in its page slot.
+    ops::PagedAttention::addProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, b.ropeCos, b.ropeSin,
+                                       b.fullQueries, step.kvLayers[layer], pageTables, sequences, rows,
+                                       geometry_.attentionQueryHeads, geometry_.kvLayout, variant);
+  };
+  const bool locates = step.decode && step.spilled.active();
+  if (!locates) project();
   std::vector<ops::AttentionHistory> histories(sequences.size());
   ops::LaneTable historyTables = pageTables;
   if (step.decode) {
     std::vector<ops::AttentionBlocks> attended(sequences.size());
     std::ranges::copy(blocks, attended.begin());
     // The lists' located blocks resolve from spilled history pages, which
-    // the projection's stores into the step's own slots do not touch.
-    if (step.spilled.active()) {
+    // the projection's stores into the step's own slots do not touch: the
+    // projection runs beside the host step that reads them.
+    if (locates) {
       if (blocks.empty() || !blocks.front().stride)
         throw std::logic_error("a decode step over spilled K/V attends without block lists");
       // The lanes' lists lie in one buffer, the lists of each lane's tiles at
@@ -411,7 +416,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       ops::AttentionBlocks command = blocks.front();
       command.list = 0;
       const ops::AttentionBlocks located =
-          step.spilled.verify(step.graph, layer, command, step.attention->sequences().front().lists());
+          step.spilled.verify(step.graph, layer, command, step.attention->sequences().front().lists(), project);
       for (size_t index = 0; index < blocks.size(); ++index) {
         attended[index] = located;
         attended[index].list = blocks[index].list;

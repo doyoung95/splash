@@ -46,6 +46,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <vector>
@@ -127,12 +128,15 @@ public:
   // laneLists on, whose pages' sources are lanes[l] (null for a lane none of
   // whose pages holds only its index), writes their locations to
   // `locations` (an array of the lists' shape) and counts into `stats`.
-  // Returns the lists with their locations, for the located split.
+  // Returns the lists with their locations, for the located split. `beside`,
+  // if any, adds dispatches that run while the step resolves: they write
+  // neither the lists nor their counts, and read no slot of the cache.
   [[nodiscard]] ops::AttentionBlocks addResolve(metal::CommandGraph &graph, uint32_t layer,
                                                 std::span<const std::shared_ptr<const KvPageSources>> lanes,
                                                 const ops::AttentionBlocks &blocks, uint32_t laneLists,
                                                 const metal::MetalBuffer &locations,
-                                                std::shared_ptr<KvReadStats> stats);
+                                                std::shared_ptr<KvReadStats> stats,
+                                                const std::function<void()> &beside = {});
   // Once the command completed: the blocks its resolves could not read, each
   // for every lane that listed it. Their slots were freed.
   [[nodiscard]] std::vector<KvReadFailure> takeFailures();

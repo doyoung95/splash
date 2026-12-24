@@ -634,16 +634,30 @@ void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t 
   const uint32_t stride = visible / kTokens + 1, lists = lanes * laneLists;
   const ops::AttentionBlocks blocks{test::sharedBuffer(backend, uint64_t{lists} * stride * sizeof(uint32_t)),
                                     test::sharedBuffer(backend, lists * sizeof(uint32_t)), stride, 0};
-  const auto attend = [&](KvBlockCache *cache, const Lanes &sources, const std::shared_ptr<KvReadStats> &stats) {
+  // Overlapped, the resolve runs beside a dispatch that lists the same blocks
+  // into buffers of its own, as a decode step's projection runs.
+  const ops::AttentionBlocks apart{test::sharedBuffer(backend, blocks.lists.sizeBytes()),
+                                   test::sharedBuffer(backend, blocks.counts.sizeBytes()), stride, 0};
+  const auto attend = [&](KvBlockCache *cache, const Lanes &sources, const std::shared_ptr<KvReadStats> &stats,
+                          bool overlapped = false) {
     std::memset(blocks.lists.contents(), 0xff, blocks.lists.sizeBytes());
     std::memset(blocks.counts.contents(), 0xff, blocks.counts.sizeBytes());
     metal::CommandGraph graph;
     ops::PagedAttention::addBlockLists(graph, masks, words, sequences, fixture.rows(), blocks);
     const MetalBuffer locations = test::sharedBuffer(backend, uint64_t{lists} * stride * sizeof(uint32_t));
+    const std::function<void()> beside = [&] {
+      ops::PagedAttention::addBlockLists(graph, masks, words, sequences, fixture.rows(), apart);
+    };
     fixture.addGraph(graph, verify,
-                     cache ? cache->addResolve(graph, kLayer, sources, blocks, laneLists, locations, stats) : blocks,
+                     cache ? cache->addResolve(graph, kLayer, sources, blocks, laneLists, locations, stats,
+                                               overlapped ? beside : std::function<void()>{})
+                           : blocks,
                      laneLists);
+    if (cache) require(graph.command().events.front().beside == (overlapped ? 1 : 0), "a resolve's beside work is lost");
+    std::memset(apart.counts.contents(), 0xff, apart.counts.sizeBytes());
     static_cast<void>(backend.submitCommandAsync(graph.command()).wait());
+    require(!overlapped || !std::memcmp(apart.counts.contents(), blocks.counts.contents(), blocks.counts.sizeBytes()),
+            "a resolve's beside work did not run");
     const auto *output = static_cast<const uint16_t *>(fixture.buffer(Tensor::Output).contents());
     return std::vector<uint16_t>(output, output + fixture.buffer(Tensor::Output).sizeBytes() / sizeof(uint16_t));
   };
@@ -679,7 +693,7 @@ void attendsThroughLocations(MetalBackend &backend, kv::Format format, uint32_t 
   auto read = std::make_shared<KvReadStats>();
   require(attend(&cache, earlier, read) != resident, "attention through other copies' bytes did not differ");
   auto stats = std::make_shared<KvReadStats>();
-  require(attend(&cache, sources, stats) == resident, "attention through the resolve's locations differs");
+  require(attend(&cache, sources, stats, true) == resident, "attention through the resolve's locations differs");
   // A block two of a lane's lists hold is read once, the second a hit.
   require(stats->misses == read->misses && stats->hits == read->hits,
           "the resolve found blocks of the copies before");

@@ -56,9 +56,10 @@ public:
   // After a layer's block lists, before its attention: the lists with the
   // locations of their entries' blocks (KvBlockCache::addResolve), each
   // lane's `laneLists` lists of its tiles, for the located split. Only an
-  // active one, for lists.
+  // active one, for lists. `beside` as addResolve's.
   [[nodiscard]] ops::AttentionBlocks verify(metal::CommandGraph &graph, uint32_t layer,
-                                            const ops::AttentionBlocks &blocks, uint32_t laneLists);
+                                            const ops::AttentionBlocks &blocks, uint32_t laneLists,
+                                            const std::function<void()> &beside);
   // After a prefill chunk's store: the K/V its attention reads, staged when
   // the history of `sequence` holds Index pages (KvHistoryStream), else
   // `pool`. The chunk's pages are [chunkFirstPage, chunkFirstPage +

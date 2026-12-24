@@ -379,7 +379,8 @@ ops::AttentionBlocks KvBlockCache::addResolve(metal::CommandGraph &graph, uint32
                                               std::span<const std::shared_ptr<const KvPageSources>> lanes,
                                               const ops::AttentionBlocks &blocks, uint32_t laneLists,
                                               const metal::MetalBuffer &locations,
-                                              std::shared_ptr<KvReadStats> stats) {
+                                              std::shared_ptr<KvReadStats> stats,
+                                              const std::function<void()> &beside) {
   const Impl &impl = *impl_;
   const uint64_t lists = blocks.list + uint64_t{laneLists} * lanes.size(), entries = lists * blocks.stride;
   if (layer >= impl.format.layout().attentionLayers || lanes.empty() || lanes.size() > kLanes || !laneLists ||
@@ -400,7 +401,7 @@ ops::AttentionBlocks KvBlockCache::addResolve(metal::CommandGraph &graph, uint32
                impl->work.add(nanoseconds(timing.workSeconds));
                impl->resume.add(nanoseconds(timing.resumeSeconds));
              },
-             metal::HostStepGpu::Awake);
+             metal::HostStepGpu::Awake, {}, beside, {locations});
   ops::AttentionBlocks located = blocks;
   located.locations = locations;
   located.locationPages = impl.locationPages;
