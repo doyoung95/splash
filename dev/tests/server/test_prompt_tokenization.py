@@ -1018,6 +1018,19 @@ class ReplyTokensTests(HarnessTestCase):
         kept = first + reply + [self.end]
         self.assertEqual(second[: len(kept)], kept)
 
+    def test_each_reply_to_one_prompt_is_kept(self):
+        cache = PromptTokenizer(self.tokenizer, QWEN.message_boundary, 32768, 1)
+        opening = "<|im_end|>\n<|im_start|>assistant\n<think>"
+        prompt = self.HEAD + opening
+        for text in ("Hello world!</think>Hello", "world!</think>Hello world!"):
+            first = list(cache.encode(prompt))
+            reply = spelled(self.tokenizer, text)
+            cache.keep_reply(0, cache.reply_start(prompt), reply, text)
+            kept = first + reply + [self.end]
+            self.assertEqual(
+                list(cache.encode(prompt + text + opening))[: len(kept)], kept
+            )
+
     def test_a_restarted_server_reads_what_the_engine_took_back(self):
         """The persistent cache holds whole pages, so its tokens end anywhere:
         in a message, a run of quoted text or a character."""

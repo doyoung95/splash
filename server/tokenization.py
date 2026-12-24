@@ -525,7 +525,9 @@ class PromptTokenizer:
                 tokens = cached_tokens[: token_ends[-1]]
                 self.hits += 1
                 self.reused_tokens += len(tokens)
-        if reused_chars < boundary:
+        # A prompt whose whole prefix a longer one holds, as a regenerated
+        # answer's, is kept too: its own reply is kept after it.
+        if key != prefix:
             # The rest of the prefix encodes in one call, or where it is
             # segmented in one call a segment (_segments), never one a
             # message: one call per message took a cold 800-message,
