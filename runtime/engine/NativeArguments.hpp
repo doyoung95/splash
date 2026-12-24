@@ -113,7 +113,9 @@ struct NativeArguments final {
   float expertResidentBias = 0.0f;
   // --expert-keep 1..8, --expert-reference 0|8..64, --expert-protect 0..8 and
   // --expert-free-resident on|off: RuntimeResourcesConfig::expertKeep.
-  ops::MoeExpertKeep expertKeep = {};
+  // By default a token's best 4 and those of its others in memory, weighed
+  // against its best 8; keep 8 with reference 0 is the model's own routing.
+  ops::MoeExpertKeep expertKeep = {4, 8, 0, true};
   // --sparse-kv-memory BYTES|auto: the target of a block-sparse target's hot
   // block cache; none, auto, its floor (RuntimeResourcesConfig::sparseKvMemory).
   std::optional<uint64_t> sparseKvMemory;

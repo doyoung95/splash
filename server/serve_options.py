@@ -930,11 +930,12 @@ SERVE_OPTIONS = (
         "memory",
         dict(
             type=_expert_count(1, 8),
-            default=None,
+            default=4,
             metavar="N",
-            help="experimental: a MoE model whose experts stream computes "
-            "only each token's N best experts of its usual eight, so it "
-            "reads and computes fewer; it changes answers (default: all)",
+            help="a MoE model whose experts stream computes only each token's "
+            "N best experts of its usual eight, so it reads and computes "
+            "fewer; it changes answers (default: 4; --expert-keep 8 "
+            "--expert-reference 0 computes all eight, the model's own routing)",
         ),
         engine=EngineArgument("--expert-keep"),
     ),
@@ -943,11 +944,11 @@ SERVE_OPTIONS = (
         "memory",
         dict(
             type=_expert_count(8, 64, zero=True),
-            default=None,
+            default=8,
             metavar="N",
-            help="experimental: with --expert-keep, weigh the kept experts "
-            "against the token's N best ones, e.g. 8 or 16, rather than "
-            "against the kept ones alone (default: 0, the kept ones)",
+            help="with --expert-keep, weigh the kept experts against the "
+            "token's N best ones, e.g. 8 or 16, rather than against the kept "
+            "ones alone, 0 (default: 8)",
         ),
         engine=EngineArgument("--expert-reference"),
     ),
@@ -969,10 +970,10 @@ SERVE_OPTIONS = (
         "memory",
         dict(
             choices=("off", "on"),
-            default="off",
-            help="experimental: with --expert-keep, a token also keeps those "
-            "of its usual experts that are already in memory, which cost no "
-            "read (default: off)",
+            default="on",
+            help="with --expert-keep, a token also keeps those of its usual "
+            "experts that are already in memory, which cost no read "
+            "(default: on)",
         ),
         engine=EngineArgument("--expert-free-resident"),
     ),

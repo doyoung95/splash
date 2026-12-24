@@ -63,7 +63,8 @@ ple_file_cache_default | --ple-file-cache auto | auto auto
 expert_memory | --expert-memory 16G | auto auto --expert-memory 17179869184
 expert_memory_off | --expert-memory off | auto auto --expert-memory off
 expert_resident_bias | --expert-resident-bias 0.05 | auto auto --expert-resident-bias 0.05
-expert_keep | --expert-keep 4 --expert-reference 16 --expert-protect 2 --expert-free-resident on | auto auto --expert-keep 4 --expert-reference 16 --expert-protect 2 --expert-free-resident on
+expert_keep | --expert-keep 4 --expert-reference 16 --expert-protect 2 --expert-free-resident on | auto auto --expert-reference 16 --expert-protect 2
+expert_keep_all | --expert-keep 8 --expert-reference 0 | auto auto --expert-keep 8 --expert-reference 0
 expert_memory_auto | --expert-memory auto --ple-memory auto | auto auto
 expert_file_cache | --expert-file-cache on | auto auto --expert-file-cache on
 expert_file_cache_off | --expert-file-cache off | auto auto

@@ -230,6 +230,7 @@ void testServerCommandLines(const char *path) {
       {"expert_memory_off", [](NativeArguments &read) { read.expertMemory = {StreamedSetting::Mode::Off, 0}; }},
       {"expert_resident_bias", [](NativeArguments &read) { read.expertResidentBias = 0.05f; }},
       {"expert_keep", [](NativeArguments &read) { read.expertKeep = {4, 16, 2, true}; }},
+      {"expert_keep_all", [](NativeArguments &read) { read.expertKeep = {8, 0, 0, true}; }},
       // Auto is the engine's default, which the server leaves out.
       {"expert_memory_auto", [](NativeArguments &) {}},
       {"expert_file_cache", [](NativeArguments &read) { read.expertFileCache = true; }},

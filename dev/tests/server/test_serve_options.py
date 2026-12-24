@@ -241,7 +241,7 @@ OPTIONS = {
     ),
     "--expert-protect": values("--expert-protect", {"0": 0, "2": 2, "8": 8}, ("9", "-1", "bad")),
     "--expert-free-resident": values(
-        "--expert-free-resident", {"off": "off", "on": "on"}, ("", "auto", "ON", "true")
+        "--expert-free-resident", {"on": "on", "off": "off"}, ("", "auto", "ON", "true")
     ),
     "--sparse-kv-memory": values(
         "--sparse-kv-memory",
