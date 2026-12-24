@@ -10,6 +10,7 @@
 #include <array>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace splash::ops {
 
@@ -118,6 +119,23 @@ struct DraftVocabulary final {
   bool operator==(const DraftVocabulary &) const = default;
 };
 
+// An order of a vocabulary head's rows whose first and last rows hold the
+// tokens of a set scattered through the vocabulary, so that a view of the head
+// computes them alone: `common`, a DraftVocabulary of rows. It is swaps of
+// pairs, so the token of row r is the row of token r, and the same swaps put a
+// row of logits back in the tokens' order in place (LogitFinish::swap).
+struct DraftHeadOrder final {
+  // The set's tokens are the bits of `members`, a vocabulary of whole words.
+  // Rows trade places within [0, narrow) and within [subset.leading,
+  // subset.trailing) alone, so that a vocabulary of tokens split there holds
+  // the same tokens in this order. Throws unless the set fills `common`.
+  DraftHeadOrder(std::span<const uint64_t> members, DraftVocabulary common, uint32_t narrow, DraftVocabulary subset);
+
+  std::vector<uint32_t> tokens; // the token of each row
+  std::vector<std::array<uint32_t, 2>> swaps;
+  DraftVocabulary common;
+};
+
 // Where a draft step's logits lie (DraftTokenRun in metal/abi/Sampling.h), in
 // blocks of a head's outputs each, and each lane's place in them: its
 // proposal rows' in every block and its selector hidden rows'.
@@ -125,6 +143,9 @@ struct DraftLogits final {
   std::array<DraftTokenRun, SPLASH_DRAFT_TOKEN_RUNS> runs{};
   uint32_t count = 0;
   std::array<uint8_t, SPLASH_MAXIMUM_BATCH_WIDTH> places{};
+  // The token of each row of the head (DraftHeadOrder::tokens, uint32), where
+  // the runs' tokens are its rows; none where a row is its token's.
+  metal::MetalBuffer order{};
 
   // Adds the block of the lanes at places 0 to `lanes` - 1, whose rows hold
   // the tokens of `tokens` in order, `stride` floats apart from float `first`

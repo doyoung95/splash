@@ -18,3 +18,17 @@ kernel void logit_finish(device float *logits [[buffer(0)]], constant LogitFinis
   else if (p.softcap != 0.0f)
     logit = p.softcap * precise::tanh(logit / p.softcap);
 }
+
+// Trades the logits of a pair of columns, a thread a pair: threadgroup (pair
+// group, row).
+kernel void logit_swap(device float *logits [[buffer(0)]], device const uint2 *pairs [[buffer(1)]],
+                       constant LogitSwapParams &p [[buffer(2)]], uint2 group [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]]) {
+  const uint pair = group.x * LOGIT_FINISH_THREADS + tid;
+  if (pair >= p.count || group.y >= p.rows) return;
+  const uint2 columns = pairs[pair];
+  device float *row = logits + ulong(group.y) * p.vocabulary;
+  const float first = row[columns.x];
+  row[columns.x] = row[columns.y];
+  row[columns.y] = first;
+}

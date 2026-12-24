@@ -51,10 +51,12 @@ struct RowOrder {
   uint32_t valueHeadsPerKey = 0;
   bool reversed = false;
   uint32_t pairedHeadRows = 0;
+  // Or, not empty, the source row of each image row (ops::DraftHeadOrder's).
+  std::span<const uint32_t> sources{};
 
   // Whether every row is read from where it is stored.
   [[nodiscard]] constexpr bool asStored() const noexcept {
-    return from == UINT64_MAX && !reversed && !pairedHeadRows;
+    return from == UINT64_MAX && !reversed && !pairedHeadRows && sources.empty();
   }
 };
 

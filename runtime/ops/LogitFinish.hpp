@@ -26,6 +26,11 @@ struct LogitFinish final {
   // them, of `rows` rows of `vocabulary` fp32 logits, in place.
   static void add(metal::CommandGraph &graph, metal::MetalBuffer logits, uint32_t vocabulary, uint32_t rows,
                   LogitFinishValues values);
+  // Trades the logits of each of `count` pairs of columns (`pairs`, uint32
+  // [count][2], no column twice) in place, in `rows` rows of `vocabulary`: a
+  // head's rows in another order, back in the tokens' (DraftHeadOrder).
+  static void swap(metal::CommandGraph &graph, metal::MetalBuffer logits, metal::MetalBuffer pairs, uint32_t count,
+                   uint32_t vocabulary, uint32_t rows);
 };
 
 } // namespace splash::ops

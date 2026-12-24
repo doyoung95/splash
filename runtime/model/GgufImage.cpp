@@ -3,6 +3,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/QuantFormat.h"
 #include "model/GgufImageLayout.hpp"
+#include "model/QwenDraftHead.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/StateLayout.hpp"
 #include "model/WeightLayout.hpp"
@@ -931,7 +932,9 @@ std::vector<Image> targetImages(const GgufFile &file, const QwenTargetDimensions
   }
   Builder headImage(file, g, problems, "head.bin", layerImages, 2, options);
   head(headImage);
-  headImage.quantized("output.weight", g.vocabularySize, g.hiddenSize);
+  RowOrder headOrder;
+  if (const ops::DraftHeadOrder *order = draftHeadOrder(g)) headOrder.sources = order->tokens;
+  headImage.quantized("output.weight", g.vocabularySize, g.hiddenSize, headOrder);
   images.push_back(headImage.finish());
   Builder embedding(file, g, problems, "embedding.bin", g.vocabularySize, g.hiddenSize, options);
   embedding.embeddingRows("token_embd.weight");

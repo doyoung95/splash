@@ -7,13 +7,17 @@
 #include "TestChecks.hpp"
 #include "metal/abi/QuantFormat.h"
 #include "model/DFlashDraft.hpp"
+#include "model/QwenDraftHead.hpp"
 #include "model/QwenHybridLayout.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/Weights.hpp"
 
+#include <array>
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <numeric>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -78,12 +82,45 @@ void headRowsHoldEachToken() {
   check({{64, 960}, {128, 896}, {}}, 1024, "subsets that grow at both ends");
 }
 
+// The Qwen vocabulary's head order: swaps, each token's row the token of its
+// row, that leave the older vocabularies' tokens where their rows are and hold
+// the common ones, Hangul's among them, in the common rows.
+void commonTokensLeadTheHead() {
+  const splash::ops::DraftHeadOrder &order = splash::model::qwenDraftHeadOrder();
+  require(order.tokens.size() == 248'320, "the head's order is not of its rows");
+  for (uint32_t row = 0; row < order.tokens.size(); ++row) {
+    const uint32_t token = order.tokens[row];
+    require(token < order.tokens.size() && order.tokens[token] == row, "the head's order is not its own inverse");
+    for (const DraftVocabulary kept : {splash::model::kQwenNarrowDraftVocabulary, splash::model::kQwenDraftVocabulary})
+      require(kept.holds(row) == kept.holds(token), "the head's order moves a token out of its vocabulary");
+  }
+  std::vector<uint32_t> swapped(order.tokens.size());
+  std::iota(swapped.begin(), swapped.end(), 0U);
+  for (const auto &[a, b] : order.swaps) std::swap(swapped[a], swapped[b]);
+  require(swapped == order.tokens, "the head's swaps are not its order");
+  for (const Projection::RowRange range : order.common.rows(248'320))
+    require(range.first % QUANT_TILE_ROWS == 0 && range.count % QUANT_TILE_ROWS == 0, "the common rows are not whole tiles");
+  // "." and " the" (13, 262) and the chat tokens are common, CJK's 100,000 is not.
+  for (const uint32_t token : {13U, 262U, 248'044U, 248'319U})
+    require(order.common.holds(order.tokens[token]), "a frequent token is not common");
+  require(!order.common.holds(order.tokens[100'000]), "a CJK token is common");
+  bool thrown = false;
+  try {
+    const std::array<uint64_t, 4> none{};
+    splash::ops::DraftHeadOrder({none}, {64, 192}, 128, {128, 256});
+  } catch (const std::invalid_argument &) {
+    thrown = true;
+  }
+  require(thrown, "a set that does not fill its rows was taken");
+}
+
 } // namespace
 
 int main() {
   try {
     laneVocabulary();
     headRowsHoldEachToken();
+    commonTokensLeadTheHead();
     std::cout << "draft vocabulary: PASS\n";
     return 0;
   } catch (const std::exception &error) {

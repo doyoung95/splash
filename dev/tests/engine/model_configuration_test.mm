@@ -307,7 +307,10 @@ void testFamilies(const std::filesystem::path &fixtures) {
     if (source == model::TargetSource::Gguf) qwen4 = qwen4.with(&SourceModel::record, R"("mlx-affine")", R"("gguf")");
     const model::ModelDescriptor descriptor = inspect(qwen4);
     const auto *layout = std::get_if<model::Qwen4ExpLayout>(&descriptor.target);
-    require(layout && *layout == model::kQwen4_35BLayout && descriptor.targetSource == source &&
+    // A GGUF's head loads in the order of its draft's common tokens.
+    model::Qwen4ExpLayout expected = model::kQwen4_35BLayout;
+    expected.commonDraftVocabulary = source == model::TargetSource::Gguf;
+    require(layout && *layout == expected && descriptor.targetSource == source &&
                 descriptor.draft == test::qwen4_35bDraft() && layout->hyperConnected() &&
                 descriptor.targetKvLayout.reads == kv::Reads::SelectedBlocks &&
                 descriptor.targetKvLayout.indexDimension == layout->indexerHeadDimension &&

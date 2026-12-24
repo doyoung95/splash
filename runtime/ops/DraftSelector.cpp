@@ -23,6 +23,31 @@ constexpr uint32_t kEdgeThreads = 256;
 
 } // namespace
 
+DraftHeadOrder::DraftHeadOrder(std::span<const uint64_t> members, DraftVocabulary kept, uint32_t narrow,
+                               DraftVocabulary subset)
+    : tokens(members.size() * 64), common(kept) {
+  const uint32_t vocabulary = static_cast<uint32_t>(tokens.size());
+  if (kept.leading > narrow || narrow > subset.leading || subset.leading > kept.trailing ||
+      kept.trailing > subset.trailing || subset.trailing > vocabulary)
+    throw std::invalid_argument("a draft head's common rows lie outside its order's parts");
+  std::iota(tokens.begin(), tokens.end(), 0U);
+  const auto member = [&](uint32_t token) { return (members[token / 64] >> (token % 64) & 1) != 0; };
+  // The rows of [begin, end) that are common and hold no member, and those that
+  // hold one and are not common, trade places in their order.
+  const auto fill = [&](uint32_t begin, uint32_t end) {
+    std::vector<uint32_t> empty, astray;
+    for (uint32_t row = begin; row < end; ++row)
+      if (member(row) != kept.holds(row)) (member(row) ? astray : empty).push_back(row);
+    if (empty.size() != astray.size()) throw std::invalid_argument("a draft's common tokens do not fill their rows");
+    for (size_t pair = 0; pair < empty.size(); ++pair) {
+      swaps.push_back({empty[pair], astray[pair]});
+      std::swap(tokens[empty[pair]], tokens[astray[pair]]);
+    }
+  };
+  fill(0, narrow);
+  fill(subset.leading, subset.trailing);
+}
+
 void DraftLogits::add(std::span<const Projection::RowRange> tokens, uint32_t stride, uint32_t lanes, uint64_t first) {
   for (const Projection::RowRange range : tokens) {
     if (!range.count) continue;
@@ -165,9 +190,14 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   requireBytes(buffers.treeDraws, treeRows * SPLASH_TREE_CHILDREN, "draft tree draw");
   requireBytes(buffers.treeNext, treeRows * SPLASH_DRAFT_CANDIDATES * sizeof(float), "draft tree next");
   requireBytes(buffers.treeCaps, treeRows * sizeof(float), "draft tree cap");
-  graph.add("draft_select_top16_sharded",
-            {buffers.logits, buffers.partialIds, buffers.partialValues},
-            params, {uint64_t{count} * kPositions * shards, 1, 1});
+  const metal::DispatchSize groups{uint64_t{count} * kPositions * shards, 1, 1};
+  if (logits.order) {
+    requireBytes(logits.order, uint64_t{vocabulary_} * sizeof(uint32_t), "draft head order");
+    graph.add("draft_select_top16_ordered", {buffers.logits, buffers.partialIds, buffers.partialValues, logits.order},
+              params, groups);
+  } else {
+    graph.add("draft_select_top16_sharded", {buffers.logits, buffers.partialIds, buffers.partialValues}, params, groups);
+  }
   graph.add("draft_select_edges",
             {buffers.partialIds, buffers.partialValues, buffers.candidates,
              buffers.unary, buffers.selectorHidden, codebooks.predecessor,

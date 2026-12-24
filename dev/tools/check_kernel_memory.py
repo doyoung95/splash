@@ -78,6 +78,7 @@ OWN: tuple[tuple[str, str, str], ...] = (
         "logits",
         "each thread rewrites its own token's",
     ),
+    ("logit_swap", "logits", "each thread trades its own pair of columns of its row"),
     (
         "decode_accept_tree decode_sample_thinking_cutoff",
         "tokens",

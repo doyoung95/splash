@@ -35,6 +35,10 @@ static_assert(kGgufRepackStagingBytes <= std::numeric_limits<uint32_t>::max());
 uint64_t sourceRow(const gguf::TensorRows &rows, uint64_t row) {
   const gguf::RowOrder &order = rows.order;
   if (order.reversed) return rows.first + rows.rows - 1 - row;
+  if (!order.sources.empty()) {
+    if (order.sources.size() != rows.rows) throw GgufError("invalid weight row permutation");
+    return rows.first + order.sources[row];
+  }
   // A head's first rows are its pairs' firsts, the source's even rows, and
   // the rest their seconds, its odd ones.
   if (const uint64_t head = order.pairedHeadRows) {
@@ -1190,7 +1194,8 @@ std::optional<FileRows> storedRepackRows(const gguf::Repack &repack, uint64_t fi
       // A permutation (RowOrder) leaves single rows where they are.
       if (count > tensor.rows - row || rowReader(tensor) != RowReader::Stored || tensor.rowBytes != rowBytes ||
           !tensor.file ||
-          (count > 1 && (tensor.order.from < row + count || tensor.order.reversed || tensor.order.pairedHeadRows)))
+          (count > 1 && (tensor.order.from < row + count || tensor.order.reversed || tensor.order.pairedHeadRows ||
+                         !tensor.order.sources.empty())))
         return std::nullopt;
       return FileRows{tensor.file, tensor.file->dataOffset() + tensor.offset + sourceRow(tensor, row) * rowBytes};
     }

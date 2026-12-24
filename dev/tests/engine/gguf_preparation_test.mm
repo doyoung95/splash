@@ -59,6 +59,7 @@ using splash::metal::MetalBackend;
 // The source row image row n reads: order's grouped value heads read
 // llama.cpp's tiled ones.
 uint64_t sourceRow(uint64_t n, const model::gguf::RowOrder &order) {
+  if (!order.sources.empty()) return order.sources[n];
   if (n < order.from) return n;
   const uint64_t head = (n - order.from) / order.headRows;
   const uint64_t source = (head % order.valueHeadsPerKey) * order.keyHeads + head / order.valueHeadsPerKey;
@@ -1337,7 +1338,7 @@ void checkRepack(MetalBackend &backend, const std::filesystem::path &directory, 
   const uint64_t meta = layout.plane1_bytes ? model::alignWeightOffset(plane1 + expected.w1.size()) : plane1;
   const uint64_t bytes = model::alignWeightOffset(meta + expected.meta.size()) + model::kWeightFileAlignment;
   const std::string what = std::string("prepared ") + fmtName(f) + " rows=" + std::to_string(rows) +
-                           " K=" + std::to_string(K) + (shape.order.from == UINT64_MAX ? "" : " permuted") +
+                           " K=" + std::to_string(K) + (shape.order.asStored() ? "" : " permuted") +
                            (windows == 1 ? "" : " windows=" + std::to_string(windows)) +
                            (blockNvfp4 ? " from llama.cpp NVFP4" : "");
   const auto inputPath = directory / "repack-source";
@@ -1455,6 +1456,11 @@ void checkExecutor(MetalBackend &backend, const std::filesystem::path &directory
   // llama.cpp's NVFP4 rows that are not whole 256-element blocks (an expert down projection of 1152
   // inputs) as NVFP4's form of 64-element blocks.
   checkRepack(backend, directory, NVFP464, {256, 1152, {}}, 746, true);
+  // Rows in an order stated row by row, over several batches (a Qwen4 head's).
+  std::vector<uint32_t> scattered(8704);
+  std::iota(scattered.begin(), scattered.end(), 0U);
+  for (uint32_t row = 0; row < 3000; row += 3) std::swap(scattered[row], scattered[8703 - 2 * row]);
+  for (Fmt format : {Q5K, Q80}) checkRepack(backend, directory, format, {8704, 2048, {.sources = scattered}}, 747);
 }
 
 // The writer's chunk order (model::pipelineChunks), with tickets that record

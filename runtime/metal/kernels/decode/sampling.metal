@@ -1145,9 +1145,10 @@ inline void simd_best_head(float value, uint token, thread float &best,
 // large, so nothing below it, nor below the largest such bound of an earlier
 // chunk (`threshold`), can be in the threadgroup's top-16, and the exact
 // sorted insert only runs for the few survivors.
+template <class Tokens>
 inline void top16_scan(device const float *logits, ulong start, uint token, uint tokens, uint thread_index,
                        thread float (&values)[SPLASH_DRAFT_CANDIDATES], thread uint (&ids)[SPLASH_DRAFT_CANDIDATES],
-                       thread float &threshold) {
+                       thread float &threshold, Tokens token_of) {
   constexpr uint K = SPLASH_DRAFT_CANDIDATES;
   constexpr uint VectorTokens = 4, ChunkVectors = 16;
   // Vector loads require 16-byte alignment. Handle the run's unaligned head
@@ -1159,14 +1160,14 @@ inline void top16_scan(device const float *logits, ulong start, uint token, uint
   device const float4 *vector_row = reinterpret_cast<device const float4 *>(row + head);
   if (thread_index < head) {
     const float value = row[thread_index];
-    if (top_beats(value, token + thread_index, values[K - 1], ids[K - 1]))
-      top16_insert(values, ids, value, token + thread_index);
+    if (top_beats(value, token_of(token + thread_index), values[K - 1], ids[K - 1]))
+      top16_insert(values, ids, value, token_of(token + thread_index));
   }
   if (thread_index < tokens - tail_begin) {
     const uint column = tail_begin + thread_index;
     const float value = row[column];
-    if (top_beats(value, token + column, values[K - 1], ids[K - 1]))
-      top16_insert(values, ids, value, token + column);
+    if (top_beats(value, token_of(token + column), values[K - 1], ids[K - 1]))
+      top16_insert(values, ids, value, token_of(token + column));
   }
   for (uint chunk = 0; chunk < vectors; chunk += 256 * ChunkVectors) {
     float4 loaded[ChunkVectors];
@@ -1196,8 +1197,8 @@ inline void top16_scan(device const float *logits, ulong start, uint token, uint
       for (uint j = 0; j < VectorTokens; ++j) {
         float value = loaded[i][j];
         if (value >= threshold &&
-            top_beats(value, first + j, values[K - 1], ids[K - 1]))
-          top16_insert(values, ids, value, first + j);
+            top_beats(value, token_of(first + j), values[K - 1], ids[K - 1]))
+          top16_insert(values, ids, value, token_of(first + j));
       }
     }
   }
@@ -1209,15 +1210,11 @@ inline void top16_scan(device const float *logits, ulong start, uint token, uint
 // then pops its best sixteen in rank order. The (value desc, id asc) order is
 // total, so the partial is the same set in the same order whatever the
 // thread partition, and a row's top-16 the same whatever its shards and runs.
-kernel void draft_select_top16_sharded(
-    device const float *logits [[buffer(0)]],
-    device uint *partial_ids [[buffer(1)]],
-    device float *partial_values [[buffer(2)]],
-    constant SelectorBatchParams &params [[buffer(3)]],
-    uint group [[threadgroup_position_in_grid]],
-    uint thread_index [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+template <class Tokens>
+inline void select_top16(device const float *logits, device uint *partial_ids, device float *partial_values,
+                         constant SelectorBatchParams &params, threadgroup float (&round_values)[2][8],
+                         threadgroup uint (&round_ids)[2][8], uint group, uint thread_index, uint lane,
+                         uint simd_group, Tokens token_of) {
   constexpr uint Positions = SPLASH_DRAFT_PROPOSAL_TOKENS;
   constexpr uint K = SPLASH_DRAFT_CANDIDATES;
   const uint shards = params.shards;
@@ -1246,14 +1243,12 @@ kernel void draft_select_top16_sharded(
     const uint from = max(begin, first), to = min(end, first + run.tokens);
     if (from < to)
       top16_scan(logits, run.logits + (ulong(place) * Positions + position) * run.stride + (from - first),
-                 run.token + (from - first), to - from, thread_index, values, ids, threshold);
+                 run.token + (from - first), to - from, thread_index, values, ids, threshold, token_of);
     first += run.tokens;
   }
 
   // Sixteen rounds pop the group-wide best head; the simdgroup bests
   // alternate between two slots so one barrier per round suffices.
-  threadgroup float round_values[2][8];
-  threadgroup uint round_ids[2][8];
   for (uint rank = 0; rank < K; ++rank) {
     float head_value = values[0];
     uint head_id = ids[0];
@@ -1283,6 +1278,47 @@ kernel void draft_select_top16_sharded(
     if (head_value == best && head_id == best_id)
       top_pop<K>(values, ids);
   }
+}
+
+// The token of a run's column c is its first plus c, or, where the runs count
+// the rows of a head in another order (ops::DraftHeadOrder), that row's.
+struct OwnToken {
+  uint operator()(uint token) const thread { return token; }
+};
+struct OrderedToken {
+  device const uint *order;
+  uint operator()(uint row) const thread { return order[row]; }
+};
+
+kernel void draft_select_top16_sharded(
+    device const float *logits [[buffer(0)]],
+    device uint *partial_ids [[buffer(1)]],
+    device float *partial_values [[buffer(2)]],
+    constant SelectorBatchParams &params [[buffer(3)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float round_values[2][8];
+  threadgroup uint round_ids[2][8];
+  select_top16(logits, partial_ids, partial_values, params, round_values, round_ids, group, thread_index, lane,
+               simd_group, OwnToken{});
+}
+
+kernel void draft_select_top16_ordered(
+    device const float *logits [[buffer(0)]],
+    device uint *partial_ids [[buffer(1)]],
+    device float *partial_values [[buffer(2)]],
+    device const uint *order [[buffer(3)]],
+    constant SelectorBatchParams &params [[buffer(4)]],
+    uint group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float round_values[2][8];
+  threadgroup uint round_ids[2][8];
+  select_top16(logits, partial_ids, partial_values, params, round_values, round_ids, group, thread_index, lane,
+               simd_group, OrderedToken{order});
 }
 
 // Merges the `shards` shard partials of one row (a power of two, 2 to

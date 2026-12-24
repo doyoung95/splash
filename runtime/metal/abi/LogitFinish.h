@@ -23,3 +23,13 @@ struct LogitFinishParams {
 };
 
 static_assert(sizeof(LogitFinishParams) == 16, "logit finish parameters are 16 bytes on both sides");
+
+// `count` pairs of columns whose logits trade places in each of `rows` rows of
+// `vocabulary` (ops::LogitFinish::swap).
+struct LogitSwapParams {
+  uint32_t rows;
+  uint32_t vocabulary;
+  uint32_t count;
+};
+
+static_assert(sizeof(LogitSwapParams) == 12, "logit swap parameters are 12 bytes on both sides");

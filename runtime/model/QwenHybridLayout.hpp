@@ -129,6 +129,11 @@ struct QwenTargetDimensions {
   // A narrower subset of draftVocabulary, which a lane's steps propose from
   // while its tokens lie in it (DFlashDraft::step), none for none.
   ops::DraftVocabulary narrowDraftVocabulary{};
+  // Whether its head's rows lie in qwenDraftHeadOrder's order
+  // (model/QwenDraftHead.hpp), so that a lane whose tokens leave
+  // narrowDraftVocabulary may propose from the vocabulary's frequent and
+  // Hangul tokens alone. Set where its weights load so (inspectModelRoot).
+  bool commonDraftVocabulary = false;
   // The finish of its vocabulary head's logits (ops::LogitFinish), which
   // every target's head applies (QwenTarget::addHead), zero for none: a
   // softcap c tanh(l / c) of its tokens' logits, and its tokens, the first

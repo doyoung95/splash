@@ -3,6 +3,7 @@
 #include "model/Flint.hpp"
 #include "model/Qwen3_6Moe.hpp"
 #include "model/Qwen3_8.hpp"
+#include "model/QwenDraftHead.hpp"
 #include "model/WeightStore.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/Embedding.hpp"
@@ -12,6 +13,7 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -87,6 +89,11 @@ QwenTarget::QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeo
                        metal::MetalBackend &backend, const ops::ExecutionPlans &operators)
     : weightsBase_(weights), geometry_(geometry), backend_(backend), operators_(operators) {
   if (!geometry_.valid()) throw std::invalid_argument("Qwen target weights do not match execution geometry");
+  if (const ops::DraftHeadOrder *order = draftHeadOrder(geometry_)) {
+    headSwaps_ = backend.allocateBuffer(std::span(order->swaps).size_bytes(), metal::BufferStorage::Shared,
+                                        "vocabulary head swaps");
+    std::memcpy(headSwaps_.contents(), order->swaps.data(), headSwaps_.sizeBytes());
+  }
 }
 
 void QwenTarget::requireSharedAttention() const {
@@ -535,6 +542,10 @@ void QwenTarget::addHead(metal::CommandGraph &graph, const ops::Linear &linear, 
   linear.addHead(graph, backend_,
                  {.input = std::move(input), .output = logits, .scratch = scratch, .prepared = prepared},
                  vocabularyProjection(), rows);
+  if (headSwaps_)
+    ops::LogitFinish::swap(graph, logits, headSwaps_,
+                           static_cast<uint32_t>(draftHeadOrder(geometry_)->swaps.size()), geometry_.vocabularySize,
+                           rows);
   if (geometry_.finishesLogits())
     ops::LogitFinish::add(graph, std::move(logits), geometry_.vocabularySize, rows, geometry_.logitFinish());
 }

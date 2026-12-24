@@ -964,6 +964,10 @@ protected:
   const ops::ExecutionPlans &operators_;
 
 private:
+  // The columns its head's logits trade back to the tokens' order
+  // (draftHeadOrder), none for a head in that order.
+  metal::MetalBuffer headSwaps_;
+
   void requirePrefill(std::span<const QwenTargetPrefillChunk> chunks, const kv::PageStorage &kv,
                       QwenPrefillLayers layers) const;
   // `aneFfn` where it splits the command of `chunks`, which it then takes

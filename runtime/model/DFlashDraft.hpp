@@ -279,8 +279,9 @@ loadDFlashDraftWeights(metal::MetalBackend &backend, DraftCheckpointLoader &file
 // wider one, the narrowest first. The head writes their logits so
 // (DFlashDraft::addHead) and the selection reads them (addSelection).
 struct DFlashDraftStep final {
-  // A draft's vocabularies: the narrower subset, the subset and the whole.
-  static constexpr uint32_t kVocabularies = 3;
+  // A draft's vocabularies: the narrower subset, the subset and the whole, and
+  // its head order's common one, which holds every lane of a step or none.
+  static constexpr uint32_t kVocabularies = 4;
   std::span<const uint32_t> cacheLengths;
   std::span<const ops::DraftTreeLane> lanes;
   std::array<uint8_t, ExecutionLimits::maximumBatchWidth> order{};
@@ -311,7 +312,7 @@ public:
   DFlashDraft(const DFlashDraftWeights &weights, metal::MetalBackend &backend,
                const ops::ExecutionPlans &operators, const ops::Projection &head,
                ops::DraftVocabulary subset, ops::LogitFinishValues finish, ops::StopTokens stopTokens,
-               ops::DraftVocabulary narrowSubset = {});
+               ops::DraftVocabulary narrowSubset = {}, const ops::DraftHeadOrder *order = nullptr);
 
   // A lane's tokens that choose the vocabulary of its steps: the last of the
   // tokens it read and its anchor (proposesFrom).
@@ -327,6 +328,12 @@ public:
   // agent cycles drafted 93-100% of theirs over the subset.
   [[nodiscard]] static bool proposesFrom(ops::DraftVocabulary vocabulary, std::span<const uint32_t> tokens,
                                          uint32_t anchor);
+  // The tokens of that window that may lie outside the common tokens of a head
+  // in an order of its own (ops::DraftHeadOrder), whose rows a step computes in
+  // place of a wider vocabulary's where every lane's window allows it: over a
+  // Qwen4-35B-A3B's stored High drafts, Korean steps took them 92% of the time
+  // and lost 0.08% of a chain's tokens, and 70% with none allowed.
+  static constexpr uint32_t kUncommonTokens = 4;
   // The step of lanes of `cacheLengths` and the trees `lanes` whose tokens
   // before their anchors are `tokens`, each over the narrowest of this
   // draft's vocabularies its own tokens lie in (proposesFrom).
@@ -407,6 +414,11 @@ private:
   // adds more rows past its subset than the subset holds is refused at
   // construction.
   std::vector<Vocabulary> vocabularies_;
+  // The order of the head's rows, none for the tokens' own; its tokens on the
+  // GPU. Its common vocabulary is then the last of vocabularies_, after the
+  // whole one.
+  const ops::DraftHeadOrder *order_ = nullptr;
+  metal::MetalBuffer orderTokens_;
   // Each layer's key and value rows of its QKV projection, views of its
   // planes, which the context writers project with.
   std::vector<ops::Projection> contextKvProjections_;

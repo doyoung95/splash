@@ -43,8 +43,10 @@
 #include "TestLanes.hpp"
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/Sampling.h"
+#include "model/QwenDraftHead.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/KernelCalibration.hpp"
+#include "ops/LogitFinish.hpp"
 
 #import <Foundation/Foundation.h>
 
@@ -1564,6 +1566,73 @@ void lanesOfTheirOwnVocabularies(MetalBackend &backend) {
     }
 }
 
+// A head whose rows lie in an order of their own (ops::DraftHeadOrder). Over
+// the whole vocabulary a step keeps, bit for bit, the candidates, edges and
+// trees of one over the same logits in the tokens' order, ties too; over the
+// common rows alone, those of one whose other tokens' logits are -infinity,
+// which the draws never take. LogitFinish::swap puts the rows back.
+void orderedHeadRows(MetalBackend &backend) {
+  constexpr uint32_t vocabulary = 248320, lanes = 3;
+  const DraftHeadOrder &order = splash::model::qwenDraftHeadOrder();
+  const MetalBuffer tokens = allocate(backend, uint64_t{vocabulary} * 4),
+                    pairs = allocate(backend, order.swaps.size() * 8);
+  std::memcpy(tokens.contents(), order.tokens.data(), tokens.sizeBytes());
+  std::memcpy(pairs.contents(), order.swaps.data(), pairs.sizeBytes());
+  const std::array all{Pattern::Peaked, Pattern::Ties, Pattern::Uniform, Pattern::Sparse};
+  const DraftSelector selector(vocabulary);
+  const std::array trees{DraftTreeLane{3, kBlock - 1, 0, kChildren}, DraftTreeLane{20, kBlock - 1, 0, kChildren, {}, 0.8F, treeHash(1)},
+                         DraftTreeLane{37, kBlock - 1, 0, kChildren, {}, 1.0F, treeHash(2)}};
+  for (const bool common : {false, true})
+    for (const uint32_t shards : {2U, kShards, kMostShards}) {
+      // A sparse row would fill its places with other tokens at -infinity.
+      const std::span<const Pattern> patterns = std::span(all).first(common ? 3 : 4);
+      Random random(0x6f7264 + shards);
+      Fixture own = makeFixture(backend, vocabulary, lanes, random, patterns, 0.1F);
+      own.shards = shards;
+      auto *logits = static_cast<float *>(own.logits.contents());
+      const uint64_t rows = uint64_t{lanes} * kPositions;
+      if (common)
+        for (uint64_t row = 0; row < rows; ++row)
+          for (uint32_t token = 0; token < vocabulary; ++token)
+            if (!order.common.holds(order.tokens[token])) logits[row * vocabulary + token] = -INFINITY;
+      run(backend, selector, own, trees);
+      Random again(0x6f7264 + shards);
+      Fixture ordered = makeFixture(backend, vocabulary, lanes, again, patterns, 0.1F);
+      ordered.shards = shards;
+      ordered.codebooks = own.codebooks;
+      auto *moved = static_cast<float *>(ordered.logits.contents());
+      for (uint64_t row = 0; row < rows; ++row)
+        for (uint32_t at = 0; at < vocabulary; ++at) moved[row * vocabulary + at] = logits[row * vocabulary + order.tokens[at]];
+      DraftLogits layout = DraftLogits::of({}, vocabulary, vocabulary, lanes);
+      if (common) {
+        // The common rows packed as the view of the head writes them.
+        const uint32_t stride = order.common.columns(vocabulary);
+        std::vector<float> packed;
+        for (uint64_t row = 0; row < rows; ++row)
+          for (const Projection::RowRange range : order.common.rows(vocabulary))
+            packed.insert(packed.end(), moved + row * vocabulary + range.first, moved + row * vocabulary + range.first + range.count);
+        std::copy(packed.begin(), packed.end(), moved);
+        layout = DraftLogits::of(order.common, vocabulary, stride, lanes);
+      }
+      layout.order = tokens;
+      ordered.layout = layout;
+      run(backend, selector, ordered, trees);
+      const std::string label = std::string(common ? "common" : "whole") + " rows of an ordered head at " + std::to_string(shards) + " shards: ";
+      for (const auto &[member, what] : std::initializer_list<std::pair<MetalBuffer DraftSelectorBuffers::*, const char *>>{
+               {&DraftSelectorBuffers::candidates, "candidates"}, {&DraftSelectorBuffers::unary, "scores"},
+               {&DraftSelectorBuffers::treeSizes, "tree sizes"}, {&DraftSelectorBuffers::treeTokens, "tree tokens"},
+               {&DraftSelectorBuffers::treeScores, "tree scores"}, {&DraftSelectorBuffers::treeDraws, "draws"},
+               {&DraftSelectorBuffers::treeNext, "next probabilities"}})
+        require(!std::memcmp((own.buffers.*member).contents(), (ordered.buffers.*member).contents(), (own.buffers.*member).sizeBytes()),
+                label + what + " differ");
+      if (common) continue;
+      CommandGraph graph;
+      LogitFinish::swap(graph, ordered.logits, pairs, uint32_t(order.swaps.size()), vocabulary, uint32_t(rows));
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+      require(!std::memcmp(moved, logits, rows * vocabulary * sizeof(float)), "swapped logits are not in the tokens' order");
+    }
+}
+
 // Each buffer the selector and the verify rows reach, at its extent and one
 // element short, for three lanes: every lane's seven proposal rows of logits
 // and selector hidden rows, the workspaces of its seven positions, each
@@ -1782,6 +1851,7 @@ int main(int argc, char **argv) {
         for (const uint32_t lanes : {1U, kLanes})
           chainCase(backend, vocabulary, lanes, shards, {}, pad);
     lanesOfTheirOwnVocabularies(backend);
+    orderedHeadRows(backend);
     treesMatchTheReference(backend, 0.0F);
     treesMatchTheReference(backend, 30.0F);
     stopTokensEndTrees(backend);

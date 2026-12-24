@@ -18,6 +18,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <numeric>
 #include <optional>
@@ -1829,6 +1830,14 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
       if (!std::visit([](const auto &layout) { return layout.loraAdapters; }, result.target))
         throw std::invalid_argument("Splash applies no LoRA adapter to " + std::string(result.family()));
       result.lora = loraAdapterLayout(root / "lora");
+    }
+    // A GGUF's head alone loads in another order of rows, and an adapter's
+    // update of it would not follow. SPLASH_DRAFT_COMMON_VOCABULARY=0 (a
+    // measurement switch) keeps the tokens' order.
+    if (auto *layout = std::get_if<Qwen4ExpLayout>(&result.target);
+        layout && *layout == kQwen4_35BLayout && result.targetSource == TargetSource::Gguf && !result.lora) {
+      const char *set = std::getenv("SPLASH_DRAFT_COMMON_VOCABULARY");
+      layout->commonDraftVocabulary = !set || std::string_view(set) != "0";
     }
     return result;
   }

@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -140,7 +142,7 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
                          const ops::ExecutionPlans &operators,
                          const ops::Projection &head, ops::DraftVocabulary subset,
                          ops::LogitFinishValues finish, ops::StopTokens stopTokens,
-                         ops::DraftVocabulary narrowSubset)
+                         ops::DraftVocabulary narrowSubset, const ops::DraftHeadOrder *order)
     : weights_(weights), backend_(backend), operators_(operators),
       selector_(finish.tokens, stopTokens), finish_(finish),
       contextKvProjections_(contextKvRows(backend, weights)) {
@@ -170,6 +172,16 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
     vocabularies_.push_back(
         {tokens, added, head.rows(backend, {added[0], added[1]}).plannedAs(subset.columns(head.outputSize))});
   }
+  if (!order) return;
+  if (order->tokens.size() != head.outputSize || narrowSubset == whole)
+    throw std::invalid_argument("a draft head's order is of its rows, past a narrower subset");
+  const std::array<ops::Projection::RowRange, 2> rows = order->common.rows(head.outputSize);
+  vocabularies_.push_back({order->common, rows,
+                           head.rows(backend, {rows[0], rows[1]}).plannedAs(subset.columns(head.outputSize))});
+  order_ = order;
+  orderTokens_ = backend.allocateBuffer(std::span(order->tokens).size_bytes(), metal::BufferStorage::Shared,
+                                        "draft head order");
+  std::memcpy(orderTokens_.contents(), order->tokens.data(), orderTokens_.sizeBytes());
 }
 
 bool DFlashDraft::proposesFrom(ops::DraftVocabulary vocabulary, std::span<const uint32_t> tokens, uint32_t anchor) {
@@ -184,10 +196,27 @@ DFlashDraftStep DFlashDraft::step(std::span<const uint32_t> cacheLengths,
   DFlashDraftStep step{.cacheLengths = cacheLengths, .lanes = lanes};
   if (cacheLengths.size() != lanes.size() || tokens.size() != lanes.size() || lanes.size() > step.order.size())
     throw std::invalid_argument("a draft step's lanes, a batch's at most, each have a cache length, tokens and a tree");
-  // The last of the vocabularies, the whole one, holds every token.
+  // The whole vocabulary, which ends the search, holds every token.
   std::array<size_t, ExecutionLimits::maximumBatchWidth> narrowest{};
   for (size_t lane = 0; lane < lanes.size(); ++lane)
     while (!proposesFrom(vocabularies_[narrowest[lane]].tokens, tokens[lane], lanes[lane].anchor)) ++narrowest[lane];
+  // The common tokens, in place of a wider vocabulary than the narrowest, where
+  // every lane's window holds few others.
+  const auto common = [&](size_t lane) {
+    const std::span<const uint32_t> window =
+        tokens[lane].last(std::min<size_t>(tokens[lane].size(), kVocabularyWindow - 1));
+    const auto uncommon = [&](uint32_t token) {
+      return token >= order_->tokens.size() || !order_->common.holds(order_->tokens[token]);
+    };
+    return uncommon(lanes[lane].anchor) + std::ranges::count_if(window, uncommon) <= kUncommonTokens;
+  };
+  bool allCommon = order_ && std::ranges::any_of(narrowest, [](size_t vocabulary) { return vocabulary != 0; });
+  for (size_t lane = 0; allCommon && lane < lanes.size(); ++lane) allCommon = common(lane);
+  if (allCommon) {
+    std::iota(step.order.begin(), step.order.begin() + lanes.size(), uint8_t{0});
+    step.holding[vocabularies_.size() - 1] = static_cast<uint32_t>(lanes.size());
+    return step;
+  }
   uint32_t place = 0;
   for (size_t vocabulary = vocabularies_.size(); vocabulary-- > 0;) {
     for (size_t lane = 0; lane < lanes.size(); ++lane)
@@ -200,8 +229,10 @@ DFlashDraftStep DFlashDraft::step(std::span<const uint32_t> cacheLengths,
 ops::DraftLogits DFlashDraft::logits(const DFlashDraftStep &step) const {
   ops::DraftLogits result;
   for (size_t place = 0; place < step.lanes.size(); ++place) result.places[step.order[place]] = static_cast<uint8_t>(place);
+  result.order = orderTokens_;
   uint64_t first = 0;
-  for (size_t index = 0; index < vocabularies_.size() && step.holding[index]; ++index) {
+  for (size_t index = 0; index < vocabularies_.size(); ++index) {
+    if (!step.holding[index]) continue;
     const Vocabulary &vocabulary = vocabularies_[index];
     result.add(vocabulary.added, vocabulary.head.outputSize, step.holding[index], first);
     first += logitFloats(step, index);
@@ -405,21 +436,22 @@ void DFlashDraft::addHead(metal::CommandGraph &graph, const DFlashDecodeBuffers 
   // rows, QUANT_TILE_ROWS, which need not end at its tokens), and the softcap
   // waits for the selector's edges (addSelection).
   uint64_t first = 0;
-  for (size_t index = 0; index < vocabularies_.size() && step.holding[index]; ++index) {
+  for (size_t index = 0; index < vocabularies_.size(); ++index) {
+    if (!step.holding[index]) continue;
     const uint64_t floats = logitFloats(step, index);
     prepared = target.addHead(graph, backend_,
                               {.input = buffers.finalHidden,
                                .output = backend_.view(buffers.logits, first * sizeof(float), floats * sizeof(float)),
                                .scratch = scratch, .prepared = prepared},
                               vocabularies_[index].head, step.holding[index] * proposals);
-    first += floats;
     // The selector's rows follow the first block, which holds every lane's:
     // no later block has more, so a table one prepares holds the next one's.
-    if (!index)
+    if (!first)
       prepared = linear.add(graph,
                             {.input = buffers.finalHidden, .output = buffers.selectorHidden, .scratch = scratch,
                              .prepared = prepared},
                             weights_.selectorProjection, linear.plan(weights_.selectorProjection, rows));
+    first += floats;
   }
 }
 
