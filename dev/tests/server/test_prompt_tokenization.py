@@ -544,8 +544,8 @@ class PromptTokenizationTests(unittest.TestCase):
         self.assertEqual((cache.stats()["hits"], cache.stats()["entries"]), (1, 1))
 
     def test_prompts_kept_follow_the_lanes(self):
-        # Sixteen a lane: the default's four lanes keep 64, 64 lanes 1024.
-        for lanes, capacity in ((1, 16), (4, 64), (64, 1024)):
+        # 64 a lane: the default's four lanes keep 256, 64 lanes 4096.
+        for lanes, capacity in ((1, 64), (4, 256), (64, 4096)):
             cache = PromptTokenizer(
                 self.tokenizer, QWEN.message_boundary, NATIVE_CONTEXT, lanes
             )
@@ -995,6 +995,23 @@ class ReplyTokensTests(HarnessTestCase):
         kept = first + reply + [self.end]
         self.assertEqual(second[: len(kept)], kept)
 
+    def test_a_kept_reply_outlasts_an_agents_side_requests(self):
+        cache = PromptTokenizer(self.tokenizer, QWEN.message_boundary, 32768, 1)
+        opening = "<|im_end|>\n<|im_start|>assistant\n<think>"
+        prompt = self.HEAD + opening
+        first = list(cache.encode(prompt))
+        text = "Hello world!</think>Hello"
+        reply = spelled(self.tokenizer, text)
+        cache.keep_reply(0, cache.reply_start(prompt), reply, text)
+        for i in range(63):
+            side = f"Title {i}{opening}"
+            cache.encode(side)
+            cache.keep_reply(0, cache.reply_start(side), reply, text)
+        self.assertEqual(cache.stats()["evictions"], 0)
+        second = list(cache.encode(prompt + text + opening))
+        kept = first + reply + [self.end]
+        self.assertEqual(second[: len(kept)], kept)
+
     def test_a_kept_reply_stays_within_the_budget(self):
         cache = PromptTokenizer(self.tokenizer, QWEN.message_boundary, 4096, 1)
         prompt = self.HEAD + "<|im_end|>\n<|im_start|>assistant\n<think>"
@@ -1018,10 +1035,10 @@ class ReplyTokensTests(HarnessTestCase):
 
 class ServedLanesTests(HarnessTestCase):
     def test_a_server_keeps_prompts_for_the_lanes_its_engine_announces(self):
-        # The server sizes the cache by the lanes of its engine's Ready, 16
-        # prompts a lane, and /status reports it: 64 for the default's four
-        # lanes and 1024 for 64.
-        for lanes, capacity in ((4, 64), (64, 1024)):
+        # The server sizes the cache by the lanes of its engine's Ready, 64
+        # prompts a lane, and /status reports it: 256 for the default's four
+        # lanes and 4096 for 64.
+        for lanes, capacity in ((4, 256), (64, 4096)):
             with self.subTest(lanes=lanes):
                 harness = self.harness(lanes=lanes)
                 status, _, payload = harness.request("GET", "/status")

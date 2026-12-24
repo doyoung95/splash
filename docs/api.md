@@ -1312,8 +1312,8 @@ A later prompt can reuse a segment if its text and the next character match. Thi
 applies to byte-level BPE tokenizers whose splits are Qwen's, Inkling 2's or
 Flint's pattern (a GGUF's `qwen35`, `qwen4`, `inkling2`, `llama4` and `flint`
 profiles) and whose added tokens hold no space or newline.
-This process-local cache retains the newest prefix of up to sixteen conversations
-a lane (`--max-concurrent-requests`), 64 at the default four, in storage
+This process-local cache retains the newest prefix of up to 64 conversations a
+lane (`--max-concurrent-requests`), 256 at the default four, in storage
 sized for four prompts of the served context however Python stores their text
 (24 bytes a token) and however many lanes there are, and a request reuses only
 the history of requests of its own `cache_salt`.

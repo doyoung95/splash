@@ -277,8 +277,9 @@ class PromptTokenizer:
     # 44K-token prompts, each miss encoding one in 27 ms; with four a lane,
     # 16 in all, every turn found its prompt, 1.8 ms a request. Short prompts
     # count too, and one lane serves a conversation between an agent's side
-    # requests: a lane keeps 16.
-    LANE_PROMPTS = 16
+    # requests, whose titles and subagents pass 16 easily: a lane keeps 64. A
+    # 1,000-token chat takes 8 KB, and BUDGET_PROMPTS bounds the bytes of all.
+    LANE_PROMPTS = 64
     # The storage, which bounds the memory however many prompts and lanes it
     # holds: at a 128K context it keeps about 30 agents' 44K-token prompts
     # (about 9 bytes a token of ASCII text), so past seven lanes of such
