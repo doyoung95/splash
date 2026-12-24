@@ -504,10 +504,11 @@ class FrontendHandler(BaseHTTPRequestHandler):
             self.connection.settimeout(HTTP_IO_TIMEOUT)
         try:
             # An object, array or number takes up to 96 bytes once parsed. A
-            # server given a limit below the default, to bound its memory,
-            # charges JSON made mostly of them for them, not its length.
+            # server whose limit holds its shared budget below the usual one,
+            # to bound its memory, charges JSON made mostly of them for them,
+            # not its length.
             values = 0
-            if self.server.max_request_bytes < serve_options.DEFAULT_MAX_REQUEST_BYTES:
+            if 4 * self.server.max_request_bytes < DEFAULT_REQUEST_BODY_BUDGET:
                 values = 64 * sum(map(payload.count, (b",", b":", b"[", b"{")))
             if values > self.server.request_bodies.capacity:
                 raise APIError(

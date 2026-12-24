@@ -46,7 +46,10 @@ _CONTEXT_UNITS = {"K": 1024, "M": 1000000}
 # (Cache::kSparseHistoryFloorTokens), as the engine reads it.
 DEFAULT_CACHE_HISTORY_SPACING = 8192
 MIN_CACHE_HISTORY_SPACING = 4096
-DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
+# 18 bytes for each token of a 256K context. A full one of text, code and tools
+# takes up to 3.2 MB as JSON, and the server's memory grows by up to about 50
+# times a body's size while it encodes one.
+DEFAULT_MAX_REQUEST_BYTES = 4608 * 1024
 # The requests admitted at once unless --queue-size says otherwise: twice the
 # requests the engine runs, so that as many wait as run, and at least these.
 DEFAULT_QUEUE_SIZE = 32
@@ -1265,7 +1268,7 @@ SERVE_OPTIONS = (
             type=parse_request_size,
             default=DEFAULT_MAX_REQUEST_BYTES,
             metavar="SIZE",
-            help="maximum HTTP request body size, e.g. 128M (default: 128M); "
+            help="maximum HTTP request body size, e.g. 128M for large images (default: 4608K); "
             "shared input budget is max(512M, twice this limit), at most four "
             "times it",
         ),

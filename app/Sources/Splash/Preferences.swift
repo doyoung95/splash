@@ -775,7 +775,7 @@ extension LaunchOption {
         LaunchOption(
             flag: "--max-request-size", title: "Request size",
             help: "The largest request body, images and PDFs included.",
-            section: .requests, kind: .choice(standard: "128 MB", choices: [], custom: size(example: "256M"))),
+            section: .requests, kind: .choice(standard: "4.5 MB", choices: [], custom: size(example: "128M"))),
         LaunchOption(
             flag: "--max-image-pixels", title: "Image pixels",
             help: "The most pixels an image is resized to, 65,536 to 4,194,304.",

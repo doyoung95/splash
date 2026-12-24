@@ -149,25 +149,38 @@ class HttpBodyBudgetTests(unittest.TestCase):
                     (400, "invalid JSON request body"),
                 )
 
+    def test_a_body_past_the_default_limit_needs_a_larger_one(self):
+        limit = serve_options.DEFAULT_MAX_REQUEST_BYTES
+        body = {"content": "x" * limit}
+        status, _, payload = self.harness().request("POST", "/tokenize", body)
+        self.assertEqual(status, 413)
+        self.assertIn(b"limit is %d bytes (--max-request-size)" % limit, payload)
+        self.assertIn(b"request_too_large", payload)
+        larger = self.harness(max_request_bytes=2 * limit)
+        self.assertEqual(larger.request("POST", "/tokenize", body)[0], 200)
+
     def test_json_values_are_charged_for_the_memory_they_take(self):
         limit = 4096
         harness = self.harness(max_request_bytes=limit)
-        # A limit below the default bounds the shared budget with it.
+        # A limit below 128 MiB, as the default is, bounds the shared budget.
         self.assertEqual(harness.server.request_bodies.capacity, 4 * limit)
         self.assertEqual(
             self.harness().server.request_bodies.capacity,
-            api.DEFAULT_REQUEST_BODY_BUDGET,
+            4 * serve_options.DEFAULT_MAX_REQUEST_BYTES,
+        )
+        large = self.harness(max_request_bytes=128 * 1024**2)
+        self.assertEqual(
+            large.server.request_bodies.capacity, api.DEFAULT_REQUEST_BODY_BUDGET
         )
         body = fixtures.chat_body(ignored=[[]] * 600)
         status, _, payload = harness.request("POST", "/tokenize", body)
         self.assertEqual(status, 413, payload)
         self.assertIn(b"more JSON values", payload)
         self.wait_bytes(harness, 0)
-        # At the default limit they are charged their length alone.
-        default = self.harness()
-        default.server.request_bodies.capacity = 4 * limit
+        # At such a limit they are charged their length alone.
+        large.server.request_bodies.capacity = 4 * limit
         self.assertEqual(
-            default.request("POST", "/tokenize", body | {"content": "a"})[0], 200
+            large.request("POST", "/tokenize", body | {"content": "a"})[0], 200
         )
         # The same bytes as text pass, and so does a body of fewer values.
         for body in ({"content": "x" * 3000}, {"content": "a", "ignored": [[]] * 50}):
@@ -695,6 +708,7 @@ class HttpBodyBudgetTests(unittest.TestCase):
             tokenizer=fixtures.ImagePadTokenizer(),
             max_context=32768,
             timeout=30,
+            max_request_bytes=128 * 1024**2,
         )
         images = []
         for index in range(5):

@@ -246,22 +246,23 @@ a prompt reuses and keeps is that salt's.
 
 ## Request limits and timeouts
 
-HTTP request bodies need a `Content-Length` and are limited to 128 MiB;
-`serve --max-request-size 256M` overrides this. Concurrent input bytes share a
+HTTP request bodies need a `Content-Length` and are limited to 4,608 KiB,
+18 bytes for each token of a 256K context; `serve --max-request-size 128M`
+overrides this, as large images, PDFs and longer contexts need. Concurrent input bytes share a
 budget of at least 512 MiB (or twice the request limit), but at most four
-times the request limit, including retained
+times the request limit (18 MiB by default), including retained
 generation inputs and the image data URLs needed to start or resume a request.
 These URLs stay charged while the request holds them. An image decode already
 in progress can hold them past cancellation. The budget covers input bytes.
 Large ASCII/base64 strings can use roughly twice their encoded size during
 JSON parsing alone. Decoded images need additional memory. Under a request limit
-below the default, JSON made mostly of values is charged 64 bytes for each
+below 128 MiB, as the default is, JSON made mostly of values is charged 64 bytes for each
 comma, colon and opening bracket instead of its length, and returns 413 where
 that alone passes the
 budget. Oversized requests return 413; exhausted ingress capacity returns 503. Image and
 model context limits apply independently. Stored Responses history is charged
 before decoding. Uploads allow 30 seconds of inactivity; total upload time is
-limited to 30 seconds plus the body size at 512 KiB/s (286 seconds for 128 MiB),
+limited to 30 seconds plus the body size at 512 KiB/s (39 seconds for 4,608 KiB),
 capped by `--request-timeout` when set. Timed-out uploads return 408 and release
 their input reservation. An upload refused before it is read, such as one over
 the shared budget, is still received on these terms, so a client that sends its
