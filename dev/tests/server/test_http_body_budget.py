@@ -163,6 +163,12 @@ class HttpBodyBudgetTests(unittest.TestCase):
         self.assertEqual(status, 413, payload)
         self.assertIn(b"more JSON values", payload)
         self.wait_bytes(harness, 0)
+        # At the default limit they are charged their length alone.
+        default = self.harness()
+        default.server.request_bodies.capacity = 4 * limit
+        self.assertEqual(
+            default.request("POST", "/tokenize", body | {"content": "a"})[0], 200
+        )
         # The same bytes as text pass, and so does a body of fewer values.
         for body in ({"content": "x" * 3000}, {"content": "a", "ignored": [[]] * 50}):
             status, _, payload = harness.request("POST", "/tokenize", body)

@@ -254,9 +254,10 @@ generation inputs and the image data URLs needed to start or resume a request.
 These URLs stay charged while the request holds them. An image decode already
 in progress can hold them past cancellation. The budget covers input bytes.
 Large ASCII/base64 strings can use roughly twice their encoded size during
-JSON parsing alone. Decoded images need additional memory. JSON made mostly of
-values rather than text is charged 64 bytes for each comma, colon and opening
-bracket instead of its length, and returns 413 where that alone passes the
+JSON parsing alone. Decoded images need additional memory. Under a request limit
+below the default, JSON made mostly of values is charged 64 bytes for each
+comma, colon and opening bracket instead of its length, and returns 413 where
+that alone passes the
 budget. Oversized requests return 413; exhausted ingress capacity returns 503. Image and
 model context limits apply independently. Stored Responses history is charged
 before decoding. Uploads allow 30 seconds of inactivity; total upload time is
