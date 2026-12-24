@@ -484,9 +484,10 @@ class PromptTokenizer:
                 and self._fast_backend() is not None
             )
             if key is None:
-                for (owner, kept), (_, ends, _) in self.entries.items():
+                for (owner, kept), cached in self.entries.items():
                     if owner != salt:
                         continue
+                    ends = cached[1]
                     # Try only the cuts that could improve the match,
                     # checking the skipped text too before taking a longer
                     # branch. The last boundary failed the extension check.
@@ -509,11 +510,17 @@ class PromptTokenizer:
                         and prefix[:reused_chars] == kept[:reused_chars]
                     ):
                         key, shared, reused_chars = kept, count, start
+                        entry = cached
             if key is None:
                 self.misses += 1
                 tokens, char_ends, token_ends = array("I"), array("Q"), array("Q")
             else:
-                cached_tokens, char_ends, token_ends = self.entries.get((salt, key))
+                # Only a conversation's own next turn renews it: were a shared
+                # head to, each side request would renew the oldest before it,
+                # and a long conversation between them would go first.
+                if shared is None:
+                    entry = self.entries.get((salt, key))
+                cached_tokens, char_ends, token_ends = entry
                 char_ends, token_ends = char_ends[:shared], token_ends[:shared]
                 tokens = cached_tokens[: token_ends[-1]]
                 self.hits += 1

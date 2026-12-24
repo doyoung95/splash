@@ -999,15 +999,21 @@ class ReplyTokensTests(HarnessTestCase):
         cache = PromptTokenizer(self.tokenizer, QWEN.message_boundary, 32768, 1)
         opening = "<|im_end|>\n<|im_start|>assistant\n<think>"
         prompt = self.HEAD + opening
-        first = list(cache.encode(prompt))
         text = "Hello world!</think>Hello"
         reply = spelled(self.tokenizer, text)
-        cache.keep_reply(0, cache.reply_start(prompt), reply, text)
-        for i in range(63):
-            side = f"Title {i}{opening}"
-            cache.encode(side)
-            cache.keep_reply(0, cache.reply_start(side), reply, text)
-        self.assertEqual(cache.stats()["evictions"], 0)
+
+        def turn(text_before):
+            tokens = list(cache.encode(text_before))
+            cache.keep_reply(0, cache.reply_start(text_before), reply, text)
+            return tokens
+
+        # The side requests share a head, which must not renew one another.
+        for i in range(10):
+            turn(f"Titles<|im_end|>{i}{opening}")
+        first = turn(prompt)
+        for i in range(10, 73):
+            turn(f"Titles<|im_end|>{i}{opening}")
+        self.assertEqual(cache.stats()["evictions"], 10)
         second = list(cache.encode(prompt + text + opening))
         kept = first + reply + [self.end]
         self.assertEqual(second[: len(kept)], kept)
