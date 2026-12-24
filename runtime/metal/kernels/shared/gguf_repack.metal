@@ -34,6 +34,32 @@ static inline void gguf_copy_native(device const uchar *blk, uint j, constant Qu
   for (uint i = 0; i < f.plane1_bytes; ++i) out1[i] = blk[at1 + f.plane1_bytes * j + i];
   if (j == 0) for (uint i = 0; i < f.meta_bytes; ++i) meta[i] = blk[atMeta + i];
 }
+// The formats of 8 plane0 bytes a group that keep their native bytes, whose fields are at even bytes only: a block of
+// halfwords holds d, then qs[32] and signs[32] (IQ2_S) or qs[64], then plane1's fields. The compiler does not join byte
+// loads itself.
+static inline bool gguf_native_grid8(uint fmt) {
+  return fmt == GGUF_FMT_IQ2XXS || fmt == GGUF_FMT_IQ2XS || fmt == GGUF_FMT_IQ3XXS || fmt == GGUF_FMT_IQ2S;
+}
+// Group j's plane0: its qs, then IQ2_S's signs.
+static inline uint2 gguf_grid8_plane0(device const ushort *blk, uint fmt, int j) {
+  if (fmt == GGUF_FMT_IQ2S) return as_type<uint2>(ushort4(blk[1 + 2 * j], blk[2 + 2 * j], blk[17 + 2 * j], blk[18 + 2 * j]));
+  return as_type<uint2>(ushort4(((device const packed_ushort4 *)(blk + 1))[j]));
+}
+// Group j's plane1: IQ3_XXS's sign and scale word, IQ2_XS's scales byte, IQ2_S's qh and scales bytes, IQ2_XXS's none.
+static inline void gguf_grid8_plane1(device const ushort *blk, uint fmt, int j, device uchar *out1) {
+  device const uchar *from = (device const uchar *)(blk + 33);
+  if (fmt == GGUF_FMT_IQ3XXS) *(device uint *)out1 = as_type<uint>(ushort2(((device const packed_ushort2 *)from)[j]));
+  else if (fmt == GGUF_FMT_IQ2XS) *out1 = from[j];
+  else if (fmt == GGUF_FMT_IQ2S) *(device ushort *)out1 = ushort(from[j] | from[8 + j] << 8);
+}
+// A block's 8 groups, a tile row of plane0 units apart in `out0` and of plane1 units in `out1`. The format is a template
+// argument and each plane has a loop of its own because either in one loop cost up to half as much again.
+template <uint fmt> static inline void gguf_gather_grid8(device const ushort *blk, threadgroup uint2 *out0,
+                                                         device uchar *out1) {
+  constexpr int step = QUANT_TILE_ROWS * kQuantFormats[fmt].plane1_bytes;
+  for (int j = 0; j < 8; ++j) out0[j * int(QUANT_TILE_ROWS)] = gguf_grid8_plane0(blk, fmt, j);
+  if (step) for (int j = 0; j < 8; ++j) gguf_grid8_plane1(blk, fmt, j, out1 + j * step);
+}
 // Nibbles 0..3 of x at bits 0, 8, 16, 24 to bits 0, 16, 4, 20: four consecutive 4-bit codes as a pair word holds
 // them (gguf_store_pairs).
 static inline uint gguf_nibble_pairs(uint x) {
@@ -204,21 +230,19 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       if (j == 0) *((device float *)meta) = 1.0f;
       break;
     }
-    case GGUF_FMT_IQ3XXS: case GGUF_FMT_IQ2XXS: case GGUF_FMT_IQ2XS:   // {d, qs[64 | 32], signs and scales[32] | scales[8]}
-      gguf_copy_native(blk, j, f, 2, 66, 0, out0, out1, meta);
+    case GGUF_FMT_IQ3XXS: case GGUF_FMT_IQ2XXS: case GGUF_FMT_IQ2XS: case GGUF_FMT_IQ2S: {
+      device const ushort *from = (device const ushort *)blk;
+      *(device uint2 *)out0 = gguf_grid8_plane0(from, fmt, j);
+      gguf_grid8_plane1(from, fmt, j, out1);
+      if (j == 0) *(device ushort *)meta = from[0];
       break;
+    }
     case GGUF_FMT_IQ1S:   // {d, qs[32], qh[8] (16-bit)}
       gguf_copy_native(blk, j, f, 2, 34, 0, out0, out1, meta);
       break;
     case GGUF_FMT_IQ1M:   // {qs[32], qh[16], scales[8]}
       gguf_copy_native(blk, j, f, 0, 32, 48, out0, out1, meta);
       break;
-    case GGUF_FMT_IQ2S: {   // {d, qs[32], signs[32], qh[8], scales[8]}: plane0 the group's qs, then its signs
-      for (uint i = 0; i < 4; ++i) { out0[i] = blk[2 + 4 * j + i]; out0[4 + i] = blk[34 + 4 * j + i]; }
-      out1[0] = blk[66 + j]; out1[1] = blk[74 + j];
-      if (j == 0) { meta[0] = blk[0]; meta[1] = blk[1]; }
-      break;
-    }
     case GGUF_FMT_IQ3S:
 #ifndef GGUF_REPACK_APPLE7_8
     default:
@@ -284,11 +308,14 @@ kernel void gguf_repack(device const uchar *src [[buffer(0)]], device uchar *dst
 // are consecutive units of the tile's planes, and each row's span of staged bytes is read by one threadgroup. A grid
 // of a pair a thread in row order instead stores 32 units a tile row apart and reads a row from many threadgroups;
 // past what the caches hold (a prefill's hundreds of experts) that cost about 4x a copy of the bytes, against
-// 1.1-1.4x in this order. The grid's jobs are the host's (an indirect grid it writes in the step before).
+// 1.1-1.4x in this order. The formats of gguf_native_grid8 cost 5-7x a copy that way on Apple7: there a thread reads
+// one whole native block, and the threadgroup gathers the tile's plane0 units and stores 64 consecutive bytes a thread.
+// The grid's jobs are the host's (an indirect grid it writes in the step before).
 kernel void moe_expert_load(device const uchar *staging [[buffer(0)]], device const uint *slots [[buffer(1)]],
                             device const ulong *sources [[buffer(2)]], constant MoeExpertLoadParams &p [[buffer(3)]],
                             constant ulong *chunks [[buffer(4)]], uint3 group [[threadgroup_position_in_grid]],
                             uint index [[thread_index_in_threadgroup]]) {
+  threadgroup uint2 tile[MOE_EXPERT_LOAD_SPAN * QUANT_TILE_ROWS];
   constant MoeExpertLoadProjection &q = p.projections[group.z];
   const uint G = q.columns / 32, spans = (G + MOE_EXPERT_LOAD_SPAN - 1) / MOE_EXPERT_LOAD_SPAN;
   const uint n = group.x / spans * QUANT_TILE_ROWS + index % QUANT_TILE_ROWS;
@@ -299,6 +326,30 @@ kernel void moe_expert_load(device const uchar *staging [[buffer(0)]], device co
   device uchar *w0 = c.w0 + local * q.slot_bytes[0], *w1 = c.w1 + local * q.slot_bytes[1],
                *meta = c.meta + local * q.slot_bytes[2];
   device const ulong *at = sources + (ulong(group.y) * 3 + group.z) * p.source_planes;
+  if (!q.stored_bytes[0] && gguf_native_grid8(q.format)) {
+    static_assert(MOE_EXPERT_LOAD_THREADS * 8 == MOE_EXPERT_LOAD_SPAN * QUANT_TILE_ROWS, "a thread takes a block of 8 groups");
+    const uint row = n % QUANT_TILE_ROWS, g = first + index / QUANT_TILE_ROWS * 8;
+    if (g < end) {
+      device const ushort *blk = (device const ushort *)(staging + at[0] + ulong(n) * q.row_bytes +
+                                                         g / 8 * kQuantFormats[q.format].block_bytes);
+      device uchar *out1 = w1 + quant_tile_index(n, g, G) * kQuantFormats[q.format].plane1_bytes;
+      threadgroup uint2 *to = tile + (g - first) * QUANT_TILE_ROWS + row;
+      switch (q.format) {
+        case GGUF_FMT_IQ3XXS: gguf_gather_grid8<GGUF_FMT_IQ3XXS>(blk, to, out1); break;
+        case GGUF_FMT_IQ2XXS: gguf_gather_grid8<GGUF_FMT_IQ2XXS>(blk, to, out1); break;
+        case GGUF_FMT_IQ2XS: gguf_gather_grid8<GGUF_FMT_IQ2XS>(blk, to, out1); break;
+        default: gguf_gather_grid8<GGUF_FMT_IQ2S>(blk, to, out1);
+      }
+      ((device ushort *)meta)[quant_tile_index(n, g / 8, G / 8)] = blk[0];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint unit = index * 8;
+    if (first + unit / QUANT_TILE_ROWS < end) {
+      device uint4 *out = (device uint4 *)((device uint2 *)w0 + quant_tile_index(n - row, first, G) + unit);
+      for (int i = 0; i < 4; ++i) out[i] = uint4(tile[unit + 2 * i], tile[unit + 2 * i + 1]);
+    }
+    return;
+  }
   for (uint g = first + index / QUANT_TILE_ROWS; g < end; g += MOE_EXPERT_LOAD_THREADS / QUANT_TILE_ROWS) {
     if (q.stored_bytes[0])
       gguf_repack_stored_group(staging + at[0], staging + at[1], staging + at[2], q.stored_bytes, q.format, G, n, g,

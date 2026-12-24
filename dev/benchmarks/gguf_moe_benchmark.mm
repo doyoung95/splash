@@ -35,7 +35,7 @@
 //   int8 passes (MoeConfig::int8Passes, MLX affine 4- and 5-bit formats, af4g64 throughout by default), with the
 //   routes per expert, the rows each routed expert takes on average and the passes the plan picks.
 //   gguf-moe-benchmark <metallib> repack [rounds]
-// - the repack of streamed experts into their slots (moe_expert_load) at 1, 2, 4, 8 and 32 jobs, and of a tensor of
+// - the repack of streamed experts into their slots (moe_expert_load) at 1, 2, 4, 8, 32 and 151 jobs, and of a tensor of
 //   32 experts' rows at model preparation (gguf_repack), in each of Q4_K, Q5_K, Q6_K, Q8_0, Q2_0, IQ2_XXS and af4g64
 //   at the 35B's expert shape, the 35B's Q4_K/Q5_K pair and Flash-Next's Q2_0 shape: median GPU ms per dispatch over
 //   `rounds` commands of dispatches of their own staging and slots (over 50 MB), native GB/s, and every plane
@@ -420,7 +420,10 @@ int repackTiming(MetalBackend &backend, uint32_t rounds) {
     cases.push_back({"35b", fmtNamed(name), fmtNamed(name), 2048, 512});
   cases.push_back({"35b", Q4K, Q5K, 2048, 512});
   cases.push_back({"flash-next", Q20, Q20, 2560, 640});
-  constexpr uint32_t kNativeExperts = 8, kJobs[] = {1, 2, 4, 8, 32};
+  // Qwen4-35B-A3B UD-IQ2_XXS's layers, and the other formats that keep their native bytes.
+  for (const auto &[gateUp, down] : {std::pair{"iq2xxs", "iq2xs"}, {"iq2xs", "iq3xxs"}, {"iq2s", "iq2s"}, {"iq1s", "iq1m"}})
+    cases.push_back({"35b", fmtNamed(gateUp), fmtNamed(down), 2048, 512});
+  constexpr uint32_t kNativeExperts = 8, kJobs[] = {1, 2, 4, 8, 32, 151};
   constexpr uint64_t kPlace = 16384;
   const auto pad = [&](uint64_t bytes) { return (bytes + 2 * kPlace - 1) / kPlace * kPlace; };
   printf("%s, GPU family %u, %u cores: expert repack, median GPU ms per dispatch of %u rounds, native GB/s\n",
