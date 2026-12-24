@@ -2686,6 +2686,70 @@ void qsaShardedRankTest(MetalBackend &backend) {
   });
 }
 
+// A verify lane's scores from a tile of 8 rows that holds fewer: the register
+// tile (Apple7/8's) multiplies the lane's rows alone, so each lane of 1 to 8
+// rows must score and select, word for word, what the same rows do in a full
+// tile, which leaves nothing out. Each anchor is a row past a block, so the
+// longer lanes complete blocks of their own; the last is past
+// ops::BlockIndexer::kShardedSelectBlocks blocks and selects sharded.
+void qsaPartialScoreTile(MetalBackend &backend) {
+  constexpr uint32_t D = kQsaDimension, H = BLOCK_INDEXER_HEADS, most = 8, top = 512;
+  for (const uint32_t anchor : {4 * 1'003 + 1u, 4 * 40'003 + 1u}) {
+    std::mt19937 rng(91 + anchor);
+    const auto halves = [&](uint64_t count) {
+      std::vector<uint16_t> out;
+      for (const float value : randoms(rng, count, 1.0f)) out.push_back(bf16(value));
+      return out;
+    };
+    const uint32_t pages = (anchor + most) / kQsaPage + 1;
+    const uint32_t words = ((anchor + most) / 4 + BLOCK_INDEXER_TILE_SLACK + 31) / 32 + 1, stride = words * 32;
+    const std::vector<uint16_t> pooled = halves(uint64_t{pages} * (kQsaPage / 4) * D);
+    const MetalBuffer index = backend.allocateBuffer((pooled.size() * 2 + 16383) / 16384 * 16384, BufferStorage::Shared,
+                                                     "qwen4-test-index", BufferReach::Addressed);
+    if (index.gpuAddress() & SPLASH_KV_PAGE_INDEX_MASK) throw std::runtime_error("a QSA test index leaves no page bits");
+    std::memcpy(index.contents(), pooled.data(), pooled.size() * 2);
+    std::vector<uint64_t> entries;
+    for (uint32_t page = 0; page < pages; ++page) entries.push_back(index.gpuAddress() | page);
+    const MetalBuffer table = upload(backend, entries);
+    backend.setTableReach(table, std::span(&index, 1));
+    const std::vector<MetalBuffer> tables{table};
+    const MetalBuffer queries = upload(backend, halves(uint64_t{most} * H * D)),
+                      blockKeys = upload(backend, halves(uint64_t{most} * D));
+    struct Step {
+      std::vector<uint32_t> scores, mask, rowMasks;
+      size_t dispatches = 0;
+    };
+    const std::array<uint32_t, 1> anchors{anchor};
+    for (const ops::AttentionTile tile : {ops::AttentionTile::Register, ops::AttentionTile::Mpp}) {
+      const auto step = [&](uint32_t rows) {
+        const MetalBuffer scores = upload(backend, std::vector<uint32_t>(uint64_t{rows} * stride, kQsaPoison)),
+                          mask = upload(backend, std::vector<uint32_t>(uint64_t{rows} * words, kQsaPoison)),
+                          rowMasks = upload(backend, std::vector<uint32_t>(rows, kQsaPoison));
+        CommandGraph graph;
+        ops::BlockIndexer::addTreeSelect(
+            graph, queries, blockKeys, scores, mask, rowMasks,
+            {upload(backend, std::vector<ops::LaneRows>{{0, rows}}), upload(backend, qsaChain(rows)), rows, most, anchors,
+             {ops::laneTable({tables}), 0}, top, words, stride, tile},
+            scratch(backend, uint64_t{rows} * ops::BlockIndexer::selectScratchRowBytes()));
+        const size_t dispatches = graph.dispatches().size();
+        run(backend, graph);
+        return Step{download<uint32_t>(scores, uint64_t{rows} * stride), download<uint32_t>(mask, uint64_t{rows} * words),
+                    download<uint32_t>(rowMasks, rows), dispatches};
+      };
+      const Step full = step(most);
+      bool same = full.dispatches == (anchor / 4 > ops::BlockIndexer::kShardedSelectBlocks ? 5u : 2u);
+      for (uint32_t rows = 1; rows <= most; ++rows) {
+        const Step part = step(rows);
+        same &= std::ranges::equal(part.scores, std::span(full.scores).first(part.scores.size())) &&
+                std::ranges::equal(part.mask, std::span(full.mask).first(part.mask.size())) &&
+                std::ranges::equal(part.rowMasks, std::span(full.rowMasks).first(rows));
+      }
+      check(same, "QSA verify scores of 1 to 8 rows at " + std::to_string(anchor) + " are a full tile's, bit for bit (" +
+                      (tile == ops::AttentionTile::Register ? "register" : "MPP") + " tile)");
+    }
+  }
+}
+
 // Runs upstream block_indexer_select / block_indexer_select_tree and their
 // _apple7 variants directly from the metallib (bypassing MetalBackend's
 // automatic _apple7 swap so both kernels execute on Apple7/8 as well as
@@ -3676,6 +3740,7 @@ int main(int argc, const char *argv[]) {
         qsaRollbackTest(backend);
         qsaSelectRefusesNarrowScratch(backend);
         qsaShardedRankTest(backend);
+        qsaPartialScoreTile(backend);
         qsaSelectApple7ParityTest(backend, argv[1]);
         streamMeanTest(backend);
         pleHashTest(backend);

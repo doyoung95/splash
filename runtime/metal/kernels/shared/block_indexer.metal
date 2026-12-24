@@ -711,10 +711,11 @@ inline float indexer_widen(device const bfloat *value) {
 // piece a simdgroup at 8 rows' 32 fused rows). Every simdgroup reads its keys
 // before any writes its products, which may alias them (`products` over `k`,
 // IndexerStagedScoreTile), as indexer_tile_products stores its dots only
-// after a barrier when Aliased.
+// after a barrier when Aliased. A piece whose rows are all past the tile's
+// `active_rows`, whose products no score reads, is left at zero.
 template <uint Rows, typename Queries>
 inline void indexer_tile_products_sgf(Queries queries, threadgroup bfloat *tile_k, threadgroup float *products,
-                                      uint sg, uint lane) {
+                                      uint active_rows, uint sg, uint lane) {
   constexpr uint M = Rows * kHeads, N = kScoreBlocks, D = kDimension;
   constexpr uint Simdgroups = kScoreThreads / 32, Pieces = M / 8 * (N / 16), Turns = Pieces / Simdgroups;
   static_assert(N == 32 && M % 8 == 0 && D % 8 == 0 && Pieces % Simdgroups == 0,
@@ -732,6 +733,7 @@ inline void indexer_tile_products_sgf(Queries queries, threadgroup bfloat *tile_
     threadgroup const bfloat *b1 = b0 + 8 * D;
     c[turn][0] = float2(0.0f);
     c[turn][1] = float2(0.0f);
+    if (m0 >= active_rows * kHeads) continue;
     for (uint d0 = 0; d0 < D; d0 += 8) {
       const float2 a_pair(indexer_widen(a + d0), indexer_widen(a + d0 + 1));
       sgmatrix::mma_acc<float>(c[turn][0], a_pair, float2(indexer_widen(b0 + d0), indexer_widen(b0 + D + d0)));
@@ -762,8 +764,8 @@ inline void indexer_score_steps_sgf(Queries queries, threadgroup bfloat *tile_k,
     const uint block0 = s * kScoreBlocks;
     indexer_load_index(tile_k, index_table, index_offset, block0, blocks, tid);
     for (uint part = 0; part < Parts; ++part) {
-      indexer_tile_products_sgf<Rows>(queries + part * Rows * kHeads * kDimension, tile_k, products, tid / 32,
-                                      tid % 32);
+      indexer_tile_products_sgf<Rows>(queries + part * Rows * kHeads * kDimension, tile_k, products,
+                                      rows - part * Rows, tid / 32, tid % 32);
       indexer_store_scores<Rows>(products, scores, row0 + part * Rows, rows - part * Rows, score_stride, block0,
                                  blocks, tid);
     }
@@ -838,7 +840,7 @@ inline void indexer_score_tree_body_sgf(
   const uint index_offset = p.index_offset, score_stride = p.score_stride;
   const auto score = [&](auto lane_queries) {
     if (own) {
-      indexer_tile_products_sgf<TileRows>(lane_queries, tile_k, products, tid / 32, tid % 32);
+      indexer_tile_products_sgf<TileRows>(lane_queries, tile_k, products, rows, tid / 32, tid % 32);
       indexer_emit_own_scores(tree, scores, products, lane.first, rows, anchor, score_stride, tid);
     } else {
       indexer_score_steps_sgf<TileRows, 1, true>(lane_queries, tile_k, products, index_table, index_offset, scores,
