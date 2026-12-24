@@ -12,11 +12,11 @@ import hashlib
 import math
 import struct
 import sys
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from enum import IntEnum, IntFlag
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 20
+PROTOCOL_VERSION = 21
 # A frame is its header, the magic, the protocol version, the frame type and
 # the payload length, then the payload.
 FRAME_HEADER_BYTES = 16
@@ -134,6 +134,7 @@ class FrameType(IntEnum):
     START_FAILED = 0x0109
     WARMING = 0x010A
     PIXELS_REQUEST = 0x010B
+    CACHED_PROMPT = 0x010C
 
 
 # The frame types the engine sends; the others are the server's.
@@ -150,6 +151,7 @@ _EVENT_TYPES = frozenset(
         FrameType.START_FAILED,
         FrameType.WARMING,
         FrameType.PIXELS_REQUEST,
+        FrameType.CACHED_PROMPT,
     }
 )
 
@@ -473,6 +475,14 @@ class WarmingEvent:
     steps: int
 
 
+# Sent before Ready for each conversation the persistent cache took back that
+# no cache salt parts, the latest used first: its tokens, whole KV pages of
+# them (PromptTokenizer.restore).
+@dataclass(slots=True, frozen=True)
+class CachedPromptEvent:
+    tokens: array.array
+
+
 @dataclass(slots=True, frozen=True)
 class ReadyEvent:
     max_concurrent_requests: int
@@ -487,6 +497,9 @@ class ReadyEvent:
     vocabulary_size: int
     mask_rows: int
     stop_token_ids: tuple[int, ...]
+    # The tokens of what the first engine took back (CachedPromptEvent), until
+    # the frontend takes them.
+    cached_prompts: list[array.array] = field(default_factory=list, compare=False)
 
 
 # Where the state a request resumes from was: none for a cold start, a RAM
@@ -700,6 +713,7 @@ EngineEvent: TypeAlias = (
     | StartFailedEvent
     | WarmingEvent
     | PixelsRequestEvent
+    | CachedPromptEvent
 )
 
 
@@ -889,6 +903,8 @@ def _payload_bounds(frame_type: FrameType) -> tuple[int, int]:
             bounds = (_START_FAILED.size, _START_FAILED.size + MAX_ERROR_STRING_BYTES)
         case FrameType.WARMING:
             bounds = (_WARMING.size, _WARMING.size)
+        case FrameType.CACHED_PROMPT:
+            bounds = (4, MAX_FRAME_PAYLOAD_BYTES)
         case FrameType.PIXELS_REQUEST:
             bounds = (
                 _PIXELS_REQUEST.size + 4,
@@ -1477,6 +1493,13 @@ def _decode_event(frame: Frame) -> EngineEvent:
         if not steps or steps_done > steps:
             _fatal(IssueCode.INVALID_COUNT, "warming steps are invalid")
         return WarmingEvent(steps_done, steps)
+    if frame_type is FrameType.CACHED_PROMPT:
+        if len(payload) % 4:
+            _fatal(
+                IssueCode.INVALID_PAYLOAD_LENGTH,
+                "cached prompt payload is not whole tokens",
+            )
+        return CachedPromptEvent(array.array("I", payload))
     if frame_type is FrameType.READY:
         concurrent, context, vision, vocabulary, rows, stop_count = _READY.unpack_from(
             payload

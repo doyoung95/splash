@@ -337,6 +337,36 @@ KvCache::Chain KvCache::chain(uint64_t blockId) const {
   return result;
 }
 
+std::vector<std::vector<uint32_t>> KvCache::copiedChains(uint64_t tokens) const {
+  std::vector<const Block *> ends;
+  for (const auto &[_, entry] : blocks_)
+    if (!entry.children && entry.slot)
+      ends.push_back(&entry);
+  std::ranges::sort(ends, [](const Block *left, const Block *right) {
+    return std::pair(left->lastUsed, left->id) > std::pair(right->lastUsed, right->id);
+  });
+  std::vector<std::vector<uint32_t>> result;
+  for (const Block *end : ends) {
+    const uint64_t length = uint64_t{end->depth} * pageTokens;
+    if (length > tokens)
+      break;
+    std::vector<uint32_t> chain(length);
+    const Block *entry = end;
+    for (uint64_t begin = length - pageTokens;; begin -= pageTokens) {
+      std::ranges::copy(entry->tokens, chain.begin() + static_cast<ptrdiff_t>(begin));
+      if (!entry->parent)
+        break;
+      entry = &block(entry->parent);
+    }
+    // A salt is folded into the first block's identity (blockIdentity).
+    if (entry->identity != BlockIdentity{})
+      continue;
+    tokens -= length;
+    result.push_back(std::move(chain));
+  }
+  return result;
+}
+
 bool KvCache::contains(uint64_t blockId) const noexcept {
   return blocks_.contains(blockId);
 }

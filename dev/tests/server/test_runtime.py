@@ -2080,6 +2080,24 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(len(factory.processes), 2)
         self.assertEqual(heard, [(event, False) for event in warming])
 
+    def test_the_first_engines_ready_carries_the_prompts_it_took_back(self):
+        kept = [array("I", (1, 2)), array("I", (3,))]
+        factory = FakeFactory(
+            initial_output=b"".join(
+                native_peer.serialize_event(wire.CachedPromptEvent(tokens))
+                for tokens in kept
+            )
+            + native_peer.serialize_event(READY)
+        )
+        runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
+        self.addCleanup(runtime.close)
+        self.assertTrue(runtime.wait_ready(1))
+        self.assertEqual(runtime.capabilities.cached_prompts, kept)
+        with mock.patch.object(runtime._crash_trace, "dump"):
+            factory.processes[0].kill()
+            self.assertTrue(runtime.wait_ready(1))
+        self.assertEqual(runtime.capabilities.cached_prompts, [])
+
     def test_engines_after_the_first_ready_run_the_relaunch_command(self):
         # Engines started before any was Ready run the command, and every one
         # after it the relaunch command of that first engine's ReadyEvent.

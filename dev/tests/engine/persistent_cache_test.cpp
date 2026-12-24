@@ -653,6 +653,26 @@ void testSaltedPointsComeBackUnderTheirSalt() {
   require(next.cache.lookup(continued, {{}, salt}).resumeBoundary() == 64 &&
               next.cache.lookup(continued, {}).resumeBoundary() == 0,
           "a salted restore point did not come back under its salt alone");
+  require(next.cache.copiedChains(64).empty(), "the server was given a salted conversation's tokens");
+}
+
+// The server is given each conversation taken back once, whole, the latest used first, as many as fit.
+void testTakenBackChainsNameTheirTokens() {
+  const std::vector<uint32_t> prompt = promptOf(1000, 2), other = promptOf(5000, 1);
+  for (const bool persistent : {true, false}) {
+    Process earlier(true);
+    earlier.publish(earlier.cachePrompt(1, prompt)[1]);
+    earlier.publish(earlier.cachePrompt(2, other)[0]);
+    earlier.writeEverything();
+    Process next(persistent);
+    if (persistent)
+      static_cast<void>(next.adopt(earlier.kvLabels(), earlier.stateLabels()));
+    using Chains = std::vector<std::vector<uint32_t>>;
+    require(next.cache.copiedChains(96) == (persistent ? Chains{other, prompt} : Chains{}) &&
+                next.cache.copiedChains(95) == (persistent ? Chains{other} : Chains{}) &&
+                next.cache.copiedChains(0).empty(),
+            "the chains taken back did not name their tokens, the latest used first");
+  }
 }
 
 // Broken chains, KV no state needs and damaged or stale records are not taken back, and new blocks
@@ -3143,6 +3163,7 @@ int main() {
     testRecomputedBlocksGetCopiesOfTheirPages();
     testRestorePointsComeBack();
     testSaltedPointsComeBackUnderTheirSalt();
+    testTakenBackChainsNameTheirTokens();
     testBrokenChainsStayBehind();
     testOldestPointGoes();
     testAPointAQueuedRequestRestoresStays();

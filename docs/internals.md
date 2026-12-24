@@ -5123,6 +5123,16 @@ completion, where a Cancel frame would finish it cancelled. A Stop before the
 request's first token cancels it, and one for a request that has already
 ended is ignored.
 
+Before Ready an engine sends a CachedPrompt for each conversation the
+persistent cache took back, the latest used first, up to four times the served
+context in all: the tokens its KV blocks' labels record, whole pages of them
+(`KvCache::copiedChains`). The server seeds its prompt tokenizer with them
+(`PromptTokenizer.restore`), as a reply's generated tokens are not always those
+its text encodes to, and only the same tokens match the KV. Nothing more is
+written for this. A salted conversation is left out: its label holds a hash of
+the salt, and the server could not say whose it is. A relaunched engine's go
+unused, as the server still has its own.
+
 An engine sends Warming once it holds its weights, with the steps of its
 warm-up done of all, and again as each step ends
 ([Warmup and pipelines](#warmup-and-pipelines)), then its Ready event when the

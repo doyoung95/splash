@@ -1320,9 +1320,12 @@ the history of requests of its own `cache_salt`.
 `/status.tokenizer_cache` reports its usage: `hits` and `misses` count the
 prompts that found a cached prefix and that did not, and `evictions` the prefixes
 dropped to make room. A chat reply that ends on its own or at the output limit
-joins its prompt there as the tokens the model generated: the next prompt that renders it back as the
-same text reads those tokens, though the text alone may encode to others. The
-cache alters no prompt text and not the GPU KV cache.
+joins its prompt there as the tokens the model generated: the next prompt that
+renders it back as the same text reads those tokens, though the text alone may
+encode to others. After a restart with `--persistent-cache` the engine names the
+tokens of the conversations it took back that have no `cache_salt`, from the
+records its files already hold, so their next prompts read them too. The cache
+alters no prompt text and not the GPU KV cache.
 
 ## Errors
 

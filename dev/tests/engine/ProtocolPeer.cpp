@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -292,6 +293,13 @@ EngineEvent decodeEvent(FrameType type, Reader &in) {
     WarmingEvent event;
     event.stepsDone = in.u32();
     event.steps = in.u32();
+    return event;
+  }
+  case FrameType::CachedPrompt: {
+    CachedPromptEvent event;
+    const std::string words = in.rest();
+    event.tokens.resize(words.size() / sizeof(uint32_t));
+    std::memcpy(event.tokens.data(), words.data(), words.size());
     return event;
   }
   default:

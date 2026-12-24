@@ -18,6 +18,7 @@ import signal
 import subprocess
 import threading
 import time
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import BinaryIO, Callable, Protocol, Sequence, TypeAlias
@@ -683,6 +684,8 @@ class MultiplexedRuntime:
         # thread, without locks; it must not block. A relaunched engine's
         # warm-up is a recovery, which status reports.
         self.on_warming: Callable[[wire.WarmingEvent], None] | None = None
+        # What the first engine took back (CachedPromptEvent), for its Ready.
+        self._cached_prompts: list[array] = []
         # Called with the failure of an engine that reached Ready and the
         # first engine's ReadyEvent, under the state lock and before any
         # restart can begin; returns what gives the command of every next
@@ -1606,6 +1609,16 @@ class MultiplexedRuntime:
             if listener is not None:
                 listener(message)
             return
+        if isinstance(message, wire.CachedPromptEvent):
+            with self._state_lock:
+                if generation != self._generation or self._terminal_error is not None:
+                    return
+                if self._ready_message is not None:
+                    raise ProtocolFatal("native cached prompt arrived after ReadyEvent")
+                # The server still has the tokens of what a relaunch takes back.
+                if self._first_ready is None:
+                    self._cached_prompts.append(message.tokens)
+            return
         if isinstance(message, wire.ReadyEvent):
             with self._state_lock:
                 if generation != self._generation or self._terminal_error is not None:
@@ -1623,6 +1636,7 @@ class MultiplexedRuntime:
                 if time.monotonic() >= attempt.deadline:
                     raise EngineUnhealthy("native ReadyEvent timed out")
                 if self._first_ready is None:
+                    message = replace(message, cached_prompts=self._cached_prompts)
                     self._first_ready = message
                 # What the server serves follows the latest engine: a relaunch
                 # whose plan holds less context serves that.

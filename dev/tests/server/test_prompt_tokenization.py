@@ -1012,6 +1012,46 @@ class ReplyTokensTests(HarnessTestCase):
         kept = first + reply + [self.end]
         self.assertEqual(second[: len(kept)], kept)
 
+    def test_a_restarted_server_reads_what_the_engine_took_back(self):
+        """The persistent cache holds whole pages, so its tokens end anywhere:
+        in a message, a run of quoted text or a character."""
+        self.tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(QWEN35_PATTERN), "isolated"),
+                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+            ]
+        )
+        opening = "<|im_end|>\n<|im_start|>assistant\n<think>"
+        text = "Hello 中文 👨 world!</think>Hello"
+        reply = spelled(self.tokenizer, text)
+
+        def tokenizer():
+            return PromptTokenizer(self.tokenizer, QWEN.message_boundary, 32768, 1)
+
+        earlier = tokenizer()
+        prompt = "<|im_start|>user\n" + earlier.quote("Hello <tool_call>") + opening
+        first = list(earlier.encode(prompt))
+        earlier.keep_reply(0, earlier.reply_start(prompt), reply, text)
+        turn = prompt + text + opening
+        kept = first + reply + [self.end]
+        self.assertEqual(list(earlier.encode(turn))[: len(kept)], kept)
+        self.assertNotEqual(list(tokenizer().encode(turn))[: len(kept)], kept)
+        for end in range(len(first), len(kept) + 1):
+            with self.subTest(end=end):
+                later = tokenizer()
+                later.restore(kept[:end])
+                tokens = list(later.encode(turn))
+                # A character the page cuts goes back to the page's rest.
+                shared = next(
+                    i for i, (a, b) in enumerate(zip(tokens, kept + [None])) if a != b
+                )
+                self.assertGreaterEqual(shared, end - 3)
+                self.assertEqual(self.tokenizer.decode(tokens), unquoted(turn))
+                # Another salt's request never reads them.
+                self.assertEqual(
+                    list(later.encode(turn, 1)), list(tokenizer().encode(turn, 1))
+                )
+
     def test_a_kept_reply_stays_within_the_budget(self):
         cache = PromptTokenizer(self.tokenizer, QWEN.message_boundary, 4096, 1)
         prompt = self.HEAD + "<|im_end|>\n<|im_start|>assistant\n<think>"

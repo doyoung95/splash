@@ -378,6 +378,9 @@ public:
   [[nodiscard]] bool releaseWeights(double nowMilliseconds);
   // At Ready: the idle release counts from here, not from warmup.
   void startIdleClock(double nowMilliseconds);
+  [[nodiscard]] std::vector<std::vector<uint32_t>> copiedChains(uint64_t tokens) const {
+    return cache_.copiedChains(tokens);
+  }
   // The share of the time the engine keeps the GPU at work, in percent, from
   // kLeastGpuSharePercent to 100 (100 until set): below 100 each command owes
   // a pause of its own time, from its plan or the pause before it to its

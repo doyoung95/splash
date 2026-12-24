@@ -217,6 +217,7 @@ def engine_events():
             b"a start command ran out of GPU memory",
         ),
         "warming": p.WarmingEvent(3, 9),
+        "cached_prompt": p.CachedPromptEvent(array("I", (10, 11, 12))),
         "start": p.StartEvent(
             91, 2, 4096, 4160, p.StateSource.DISK, True, p.ReuseEnd.KV_WITHOUT_STATE, 64
         ),

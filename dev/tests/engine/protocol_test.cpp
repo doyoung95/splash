@@ -319,6 +319,7 @@ const std::vector<std::pair<std::string, EngineEvent>> &engineEvents() {
                         {},
                         "a start command ran out of GPU memory"}},
       {"warming", WarmingEvent{3, 9}},
+      {"cached_prompt", CachedPromptEvent{{10, 11, 12}}},
       {"start", StartEvent{91, 2, 4096, 4160, splash::engine::StateSource::Disk, true,
                            splash::engine::ReuseEnd::KvWithoutState, 64}},
       {"prompt_progress", PromptProgressEvent{91, 2048, 123456}},
@@ -1297,6 +1298,7 @@ void testFailureTaxonomy() {
   // A warm-up has steps, and no more of them done than it has.
   expectEventIssue(test, WarmingEvent{0, 0}, IssueCode::InvalidCount);
   expectEventIssue(test, WarmingEvent{10, 9}, IssueCode::InvalidCount);
+  expectEventIssue(test, CachedPromptEvent{}, IssueCode::InvalidCount);
   expectEventIssue(test, ReadyEvent{0, 4096, false, 64, {1}, 9},
                    IssueCode::InvalidCount);
   // Ready names the tokens that end generation, each inside the vocabulary.

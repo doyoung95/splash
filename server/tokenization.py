@@ -590,6 +590,51 @@ class PromptTokenizer:
                     return kept, text[boundary:]
         return None
 
+    def _decode(self, ids):
+        return self.tokenizer.decode(
+            ids, skip_special_tokens=False, clean_up_tokenization_spaces=False
+        )
+
+    def _pieces(self, ids):
+        """The runs of one added token, and of ordinary tokens, in `ids`: each
+        one's text, whether it is an added token's, and how many tokens."""
+        pieces = []
+        for tag, run in itertools.groupby(ids, self._added_text.get):
+            run = list(run)
+            text = self._decode(run) if tag is None else tag * len(run)
+            pieces.append((text, tag is not None, len(run)))
+        return pieces
+
+    def restore(self, tokens):
+        """Cache a conversation the engine took back from the persistent cache
+        at its start, from its tokens there (CachedPromptEvent): an earlier
+        server read them, or its model generated them, and only a prompt that
+        reads the same ones resumes there. The last KV page ends anywhere, so
+        the rest of the message it cuts encodes on its own."""
+        # These tokenizers alone decode any run of tokens to the text it spells.
+        if not (self.enabled and self._segmentable):
+            return
+        ids = list(tokens)
+        # The page can end inside a character, of at most four tokens.
+        for _ in range(3):
+            if self._decode(ids[-8:]).endswith("\ufffd"):
+                ids.pop()
+        prefix, count = "", 0
+        char_ends, token_ends = array("Q"), array("Q")
+        for piece, tag, length in self._pieces(ids):
+            if tag and piece.startswith(self.marker):
+                for n in range(1, length + 1):
+                    char_ends.append(len(prefix) + n * len(self.marker))
+                    token_ends.append(count + n)
+            prefix += piece if tag else self.quote(piece)
+            count += length
+        if not prefix or "\ufffd" in prefix:
+            return
+        if not char_ends or char_ends[-1] < len(prefix):
+            char_ends.append(len(prefix))
+            token_ends.append(count)
+        self._keep(0, None, prefix, array("I", ids), char_ends, token_ends)
+
     def keep_reply(self, salt, start, reply, text):
         """Cache a finished reply as the model generated it, `reply` its
         tokens and `text` the text its client was sent, after the prompt of
@@ -602,26 +647,12 @@ class PromptTokenizer:
         # The stop token that ends the message, which the marker stands for.
         if ids and ids[-1] == self.marker_id:
             ids.pop()
-        pieces = []
-        for tag, run in itertools.groupby(ids, self._added_text.get):
-            run = list(run)
-            pieces.append(
-                (tag * len(run), True)
-                if tag is not None
-                else (
-                    self.tokenizer.decode(
-                        run,
-                        skip_special_tokens=False,
-                        clean_up_tokenization_spaces=False,
-                    ),
-                    False,
-                )
-            )
+        pieces = self._pieces(ids)
         # A replacement character can stand for bytes that decode to no text.
-        if "\ufffd" in text or "".join(piece for piece, _ in pieces) != text:
+        if "\ufffd" in text or "".join(piece for piece, _, _ in pieces) != text:
             return
         # Marked as the next prompt's is: only the model's own tags are tokens.
-        said = "".join(piece if tag else self.quote(piece) for piece, tag in pieces)
+        said = "".join(piece if tag else self.quote(piece) for piece, tag, _ in pieces)
         prefix = prompt + opening + said + self.marker
         with self.lock:
             entry = self.entries.get((salt, prompt))

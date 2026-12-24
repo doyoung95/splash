@@ -198,6 +198,9 @@ public:
   }
 
   [[nodiscard]] Chain chain(uint64_t blockId) const;
+  // The tokens of each chain a copy on the SSD ends and no cache salt parts,
+  // the latest used first, as many as `tokens` tokens hold.
+  [[nodiscard]] std::vector<std::vector<uint32_t>> copiedChains(uint64_t tokens) const;
   [[nodiscard]] bool contains(uint64_t blockId) const noexcept;
   // The block is in the graph and not poisoned: find() can return it.
   [[nodiscard]] bool matchable(uint64_t blockId) const noexcept;

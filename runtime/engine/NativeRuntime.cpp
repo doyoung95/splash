@@ -159,6 +159,9 @@ void NativeRuntime::announceReady(const protocol::ReadyEvent &ready) {
     throw std::logic_error("unhealthy engine cannot become ready");
   if (ready_)
     throw std::logic_error("ready was already announced");
+  // As many tokens as the server keeps (PromptTokenizer.BUDGET_PROMPTS).
+  for (std::vector<uint32_t> &tokens : core_.copiedChains(uint64_t{4} * ready.maxContextTokens))
+    static_cast<void>(send(protocol::CachedPromptEvent{std::move(tokens)}));
   // A healthy engine's send fails only when a write failed and closed the
   // connection; one that cannot encode the event is no longer healthy.
   if (!send(ready)) {

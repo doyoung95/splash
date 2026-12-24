@@ -289,6 +289,9 @@ class Frontend:
             served.max_concurrent_requests,
             quote_literals=chat_format.quote_literals,
         )
+        # The latest used last, as the cache keeps them.
+        while served.cached_prompts:
+            self.prompt_tokenizer.restore(served.cached_prompts.pop())
         # The tokens of each of its turn openings, where a prompt's head ends.
         self.turn_openings = tuple(
             tuple(tokenizer(text, add_special_tokens=False)["input_ids"])

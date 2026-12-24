@@ -18,7 +18,7 @@
 // pins the bytes both sides agree on.
 namespace splash::protocol {
 
-inline constexpr uint16_t kProtocolVersion = 20;
+inline constexpr uint16_t kProtocolVersion = 21;
 // A frame is its header, the magic "SPLH", the u16 protocol version, the
 // u16 FrameType and the u64 payload length, then the payload.
 inline constexpr size_t kFrameHeaderBytes = 16;
@@ -51,6 +51,7 @@ enum class FrameType : uint16_t {
   StartFailed = 0x0109,
   Warming = 0x010A,
   PixelsRequest = 0x010B,
+  CachedPrompt = 0x010C,
 };
 
 // Request errors reject one request while preserving the stream.  An
@@ -250,6 +251,7 @@ struct RequestFrame {
 //   StartFailed    u8 kind, u8 bound, u64 requiredBytes, u64 budgetBytes,
 //                  u32 planContextTokens, u32 message bytes, the message
 //   Warming        u32 stepsDone, u32 steps
+//   CachedPrompt   u32 tokens
 struct CancelFrame {
   uint64_t requestId = 0;
 
@@ -324,6 +326,16 @@ struct WarmingEvent {
   uint32_t steps = 0;
 
   bool operator==(const WarmingEvent &) const = default;
+};
+
+// Sent before Ready for each conversation the persistent cache took back that no
+// cache salt parts, the latest used first: its tokens, whole KV pages of them.
+// One text has several token sequences, so the next prompt of the conversation
+// matches its KV only where the server reads the text as these.
+struct CachedPromptEvent {
+  std::vector<uint32_t> tokens;
+
+  bool operator==(const CachedPromptEvent &) const = default;
 };
 
 struct ReadyEvent {
@@ -515,7 +527,7 @@ using ClientMessage = std::variant<RequestFrame, CancelFrame, MaskResponseFrame,
 using EngineEvent =
     std::variant<ReadyEvent, StartEvent, PromptProgressEvent, TokensEvent,
                  MaskRequestEvent, DoneEvent, ErrorEvent, StatusJsonEvent,
-                 StartFailedEvent, WarmingEvent, PixelsRequestEvent>;
+                 StartFailedEvent, WarmingEvent, PixelsRequestEvent, CachedPromptEvent>;
 
 struct Frame {
   FrameType type = FrameType::Request;

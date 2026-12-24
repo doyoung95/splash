@@ -443,6 +443,11 @@ public:
   // and recency continue after those taken back.
   [[nodiscard]] CacheAdoption adopt(std::vector<PersistedKv> blocks,
                                     std::vector<PersistedState> states);
+  // What the server reads the taken-back conversations' tokens from
+  // (KvCache::copiedChains); none of a tier that is not persistent.
+  [[nodiscard]] std::vector<std::vector<uint32_t>> copiedChains(uint64_t tokens) const {
+    return persistent_ ? kv_.copiedChains(tokens) : std::vector<std::vector<uint32_t>>{};
+  }
   // One step of giving the restore point at this block its copies on the
   // disk tier while it stays in RAM, ahead of need: a reclaim then frees its
   // memory at once, and a persistent tier's next process takes it back. The

@@ -67,6 +67,8 @@ def _event_payload(event: wire.EngineEvent) -> tuple[wire.FrameType, bytes]:
             return wire.FrameType.WARMING, struct.pack(
                 "<II", event.steps_done, event.steps
             )
+        case wire.CachedPromptEvent():
+            return wire.FrameType.CACHED_PROMPT, event.tokens.tobytes()
         case wire.ReadyEvent():
             return wire.FrameType.READY, struct.pack(
                 f"<IIBIII{len(event.stop_token_ids)}I",

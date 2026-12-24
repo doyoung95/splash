@@ -464,6 +464,12 @@ std::optional<ProtocolIssue> validateWarming(const WarmingEvent &event) {
   return std::nullopt;
 }
 
+std::optional<ProtocolIssue> validateCachedPrompt(const CachedPromptEvent &event) {
+  if (event.tokens.empty())
+    return invalidEvent(IssueCode::InvalidCount, 0, "cached prompt has no tokens");
+  return std::nullopt;
+}
+
 std::optional<ProtocolIssue> validateReady(const ReadyEvent &event) {
   if (!event.maxConcurrentRequests || !event.maxContextTokens ||
       !event.vocabularySize || !event.maskRows || event.stopTokens.empty())
@@ -687,6 +693,15 @@ EncodedEvent encodeWarming(const WarmingEvent &event) {
   Writer writer = frameWriter(FrameType::Warming, kWarmingFixedBytes);
   writer.u32(event.stepsDone);
   writer.u32(event.steps);
+  return success(writer.take());
+}
+
+EncodedEvent encodeCachedPrompt(const CachedPromptEvent &event) {
+  if (auto issue = validateCachedPrompt(event))
+    return failure<std::vector<uint8_t>>(std::move(*issue));
+  Writer writer = frameWriter(FrameType::CachedPrompt, event.tokens.size() * sizeof(uint32_t));
+  for (uint32_t token : event.tokens)
+    writer.u32(token);
   return success(writer.take());
 }
 
@@ -1100,6 +1115,8 @@ std::string_view frameTypeName(FrameType type) {
     return "warming";
   case FrameType::PixelsRequest:
     return "pixels_request";
+  case FrameType::CachedPrompt:
+    return "cached_prompt";
   }
   return "unknown";
 }
@@ -1264,6 +1281,8 @@ serializeEvent(const EngineEvent &event, const ProtocolLimits &limits) {
             return encodeStartFailed(value, limits);
           } else if constexpr (std::is_same_v<T, WarmingEvent>) {
             return encodeWarming(value);
+          } else if constexpr (std::is_same_v<T, CachedPromptEvent>) {
+            return encodeCachedPrompt(value);
           } else if constexpr (std::is_same_v<T, PixelsRequestEvent>) {
             return encodePixelsRequest(value, limits);
           } else {
