@@ -490,9 +490,23 @@ class PromptTokenizationTests(unittest.TestCase):
         self.assert_encoding(extended)
         self.assertEqual(self.cache.stats()["entries"], 1)
         self.assert_encoding(first)
-        self.assertEqual(self.cache.stats()["entries"], 1)
+        # Both stay: the extension for its own next turn, and the shorter
+        # prompt for the new answer it asks for, kept after it.
+        self.assertEqual(self.cache.stats()["entries"], 2)
         self.assertEqual(self.cache.stats()["hits"], 2)
         self.assertEqual(self.cache.stats()["evictions"], 0)
+        for kept, said in (
+            (extended, "<|im_start|>user\nGo on.<|im_end|>"),
+            (first, "<|im_start|>assistant\nAnother.<|im_end|>"),
+        ):
+            before = self.cache.stats()["reused_tokens"]
+            self.assert_encoding(kept + said)
+            self.assertEqual(
+                self.cache.stats()["reused_tokens"] - before,
+                len(self.tokenizer(kept, add_special_tokens=False)["input_ids"]),
+            )
+            # Each extends its own prompt, and takes its place.
+            self.assertEqual(self.cache.stats()["entries"], 2)
 
     def test_branch_reuse_is_exact_under_concurrent_unicode_edits(self):
         shared = (
