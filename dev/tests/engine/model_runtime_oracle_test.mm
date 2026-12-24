@@ -7424,7 +7424,7 @@ struct SpillRecord final {
 // second ending in the page its first ends in, whose staging the second
 // still attends after the first. The tables the lanes read are what their
 // pages' entries are; the reads read history and blocks, hit and miss, and
-// add at most two command buffers an attention layer to a command, whatever
+// add at most three command buffers an attention layer to a command, whatever
 // its history (of the queue's 512, which the backend checks for every
 // command); the first decoding lane's floor of the hot block cache takes
 // the place of the staging the last prompt left; and an idle reclaim gives
@@ -7581,11 +7581,11 @@ void requireSpilledKvMatchesResident(metal::MetalBackend &backend, const model::
           "a run whose K/V spilled did not read it back");
   // A decode's reads add a resolve an attention layer, a prefill's a
   // stream's start and hand-off: steps of a command buffer, two when the
-  // GPU stays awake.
-  const uint64_t readBuffers = 2ull * model.targetKvLayout(format).attentionLayers;
+  // GPU stays awake, and a resolve one more for the projection beside it.
+  const uint64_t readBuffers = 3ull * model.targetKvLayout(format).attentionLayers;
   for (size_t command = 0; command < resident.commandBuffers.size(); ++command)
     require(spilled.commandBuffers[command] <= resident.commandBuffers[command] + readBuffers,
-            "a command's reads of spilled K/V took more than two command buffers an attention layer");
+            "a command's reads of spilled K/V took more than three command buffers an attention layer");
   std::cout << "spilled_kv_matches_resident=PASS tokens=" << tokens << " window_pages=" << options.windowPages
             << " buffers=" << options.buffers << " streamed_commands=" << history.commands
             << " streamed_pages=" << history.pages << " resolves=" << reads.reads.resolves
