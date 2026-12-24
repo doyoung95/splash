@@ -59,7 +59,9 @@
 // block's experts that are likely routed and not resident, those the next
 // block's router picks from the rows this block's input routes (the rows
 // change little from block to block), by their summed routing weights.
-// Decode reads ahead only the highest-ranked missing expert. A long chunk
+// Decode reads ahead only the highest-ranked missing expert. A longer prefill
+// chunk within SPLASH_PREFILL_PREDICT_ROWS (512 unset) predicts so too, and
+// reads every likely one. Any other long chunk
 // (rows * topK >= 3 * experts) routes nearly every expert of the next block:
 // one more host step after its last repack reads them ahead into the whole
 // staging, while the GPU runs this block's experts and the next block's

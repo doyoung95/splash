@@ -2331,6 +2331,60 @@ int streamedLateReadAhead(MetalBackend &backend, const std::filesystem::path &di
   return ok ? 0 : 1;
 }
 
+// By default a prefill chunk of up to 512 rows past a cycle's reads ahead only
+// the experts its prediction names, in no host step of its own; with
+// SPLASH_PREFILL_PREDICT_ROWS=0, as main sets for the tests of the other
+// read-ahead, a long chunk reads every expert ahead and a shorter one none.
+// Both blocks read the same rows, so the prediction is exact.
+int streamedPredictedChunks(MetalBackend &backend, const std::filesystem::path &directory) {
+  std::mt19937 rng(251);
+  const MoeShape shape{256, 512, 8, 256};
+  const uint32_t hidden = shape.hiddenSize;
+  Model m = makeModel(backend, shape, modelFormats(shape, Q40, false, true), rng);
+  // Input column g < 12 routes experts 128 + 8g to 135 + 8g.
+  std::vector<float> router(uint64_t{shape.experts} * hidden, 0.0f);
+  for (uint32_t e = 128; e < 224; ++e) router[uint64_t{e} * hidden + (e - 128) / 8] = 10.0f;
+  m.router.values = router;
+  m.router.segment = floatSegment(backend, router, shape.experts, hidden);
+  m.weights.router = m.router.segment;
+  const ExpertFile file(m, directory / "predicted-chunks.bin");
+  int failures = 0;
+  for (const bool predicts : {false, true})
+    for (const uint32_t rows : {64u, kRaggedChunkRows}) {
+      if (predicts) unsetenv("SPLASH_PREFILL_PREDICT_ROWS");
+      ExpertStore store(backend, file.blocks, shape,
+                        storeOptions(arenaBytes(m, 2 * shape.experts), file.blocks, shape));
+      setenv("SPLASH_PREFILL_PREDICT_ROWS", "0", 1);
+      growToCap(store);
+      const StepPlan step = prefillStep(backend, shape, rows);
+      Buffers b;
+      freshRows(backend, b, shape, rng);
+      for (uint32_t row = 0; row < rows; ++row) {
+        float *input = b.input.data() + uint64_t{row} * hidden;
+        std::fill_n(input, 12, 0.0f);
+        input[row % 12] = 1.0f;
+      }
+      b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
+      const std::vector<uint16_t> want = runWeights(backend, m.weights, b, step);
+      bool ok = true;
+      std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+      for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+      for (const BlockMoeWeights &weights : streamed)
+        ok = runWeights(backend, weights, b, step) == want && slotsHoldTheirExperts(m, weights, b, step.plan) && ok;
+      const ExpertStoreStats stats = store.stats();
+      const ExpertStoreStats::Use &use = stats.uses[0];
+      const uint64_t steps = loadSteps(shape, rows, !predicts) + loadSteps(shape, rows, false);
+      ok = ok && stats.failure.empty() && use.read == 192 && use.pickup.count == steps &&
+           (predicts ? use.prefetched && use.readAhead == use.prefetched
+                     : longChunk(shape, rows) || !use.readAhead);
+      printf("streamed experts: prefill %u rows, prediction %s: %llu read ahead, %llu of them routed, %llu host steps %s\n",
+             rows, predicts ? "on" : "off", (unsigned long long)use.readAhead, (unsigned long long)use.prefetched,
+             (unsigned long long)use.pickup.count, ok ? "ok" : "FAIL");
+      failures += !ok;
+    }
+  return failures;
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2340,6 +2394,7 @@ int main(int argc, const char *argv[]) {
       return 2;
     }
     try {
+      setenv("SPLASH_PREFILL_PREDICT_ROWS", "0", 1);
       MetalBackend backend(argv[1]);
       const splash::test::TemporaryDirectory directory("expert-store");
       int failures = 0;
@@ -2372,6 +2427,7 @@ int main(int argc, const char *argv[]) {
       failures += streamedExperts(backend, kFlashNextExperts, directory.path(), {{Q20, false}});
       failures += integerExpertsReadOnce(backend, directory.path());
       for (bool decode : {false, true}) failures += streamedLateReadAhead(backend, directory.path(), decode);
+      failures += streamedPredictedChunks(backend, directory.path());
       if (failures) {
         std::cerr << "expert_store_test: " << failures << " failures\n";
         return 1;

@@ -55,6 +55,18 @@ constexpr unsigned kAheadReaders = 4;
 // at three and four lanes' steps of 32 rows; a step of more rows loads in
 // two rounds, 29% more GPU a step at 48 rows and 19% more at 64.
 constexpr uint32_t kCycleRows = 32;
+// The most rows a prefill load may have to predict its next block's experts:
+// SPLASH_PREFILL_PREDICT_ROWS, from a cycle's (0 to 32: no longer chunk
+// predicts) to a chunk's 2048. On a 16-core M1 Pro with Qwen4-35B-A3B, 28% of
+// its experts resident, 64 to 256 rows after 32K took about 200 ms less with
+// it (759 -> 561, 1241 -> 1032 ms) and 512 rows 154 ms less, but 1152 rows no
+// less. 513 to 1151 rows were not measured, so they do not predict.
+constexpr unsigned long kPredictionRows = 512;
+uint32_t predictionRows() {
+  const char *set = std::getenv("SPLASH_PREFILL_PREDICT_ROWS");
+  return static_cast<uint32_t>(
+      std::clamp(set ? std::strtoul(set, nullptr, 10) : kPredictionRows, 0ul + kCycleRows, 2048ul));
+}
 // A load's rows are a long chunk when they route at least this many times as
 // many experts as a block has: routed evenly, that many routes leave about
 // e^-3, 5%, of the experts unrouted, so it routes nearly every expert.
@@ -183,6 +195,7 @@ struct Geometry final {
   // oQh signs and scales are small, disjoint tensors. Read them once at
   // load and restore into the staging tail instead of tiny reads per miss.
   uint64_t metadataBytes = 0;
+  uint32_t predictionRows = kCycleRows;
 
   // A layout of several blocks streams; one of one block holds every expert.
   [[nodiscard]] bool streams(uint32_t layout) const noexcept { return blocks[layout] > 1; }
@@ -191,6 +204,7 @@ struct Geometry final {
 Geometry geometryOf(const StreamedBlocks &streamed, ops::MoeShape shape) {
   if (!shape.valid() || streamed.blocks.empty()) throw std::invalid_argument("invalid expert store");
   Geometry g;
+  g.predictionRows = predictionRows();
   for (const gguf::StreamedExperts &experts : streamed.blocks) {
     const ExpertLayout layout = expertLayout(experts, shape);
     if (layout.front().trellisCode) {
@@ -230,7 +244,7 @@ uint64_t fixedBytesOf(const Geometry &g, uint32_t blocks, ops::MoeShape shape) {
   // A 40 x 256 slot table occupies three host pages.
   const auto buffer = [](uint64_t bytes) { return bytes <= kHostPageBytes ? bytes : alignUp(bytes); };
   const uint64_t experts = shape.experts;
-  const uint64_t scores = uint64_t{kCycleRows} * sizeof(float);
+  const uint64_t scores = uint64_t{g.predictionRows} * sizeof(float);
   return buffer(stagingOf(g, shape).bytes() + g.metadataBytes) +
          2 * buffer(blocks * experts * sizeof(uint32_t)) +
          buffer(scores * shape.routerWidth()) + 2 * buffer(scores * shape.routesPerToken()) +
@@ -491,10 +505,10 @@ struct ExpertStore::Impl {
   // slots and their projections' sources (MoE::addExpertLoad's), and its
   // grid (MTLDispatchThreadgroupsIndirectArguments), all Shared.
   metal::MetalBuffer tables, loadTables, staging, jobs, sources, grid;
-  // A cycle's load's prediction of the next block's routes (addLoad): its
+  // A predicting load's prediction of the next block's routes (addLoad): its
   // router's fp32 scores of this block's input, then each row's experts and
   // routing weights as the routing selects them (ops::MoE::addRoutes), for
-  // up to a cycle's rows; each expert's summed weight over the rows (negative
+  // up to Geometry::predictionRows rows; each expert's summed weight over the rows (negative
   // when none) orders the experts it names (predictedExperts).
   metal::MetalBuffer predictionScores, predictionRoutes, predictionWeights;
   // The decode selections' lean toward resident experts, the experts they
@@ -1445,7 +1459,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   impl.loadTables = backend.allocateBuffer(tableBytes, metal::BufferStorage::Shared, "experts/load-slot-tables");
   std::memset(impl.loadTables.contents(), 0, tableBytes);
   const auto predictionBuffer = [&](uint64_t perRow, const char *label) {
-    return backend.allocateBuffer(uint64_t{kCycleRows} * perRow * sizeof(float),
+    return backend.allocateBuffer(uint64_t{geometry.predictionRows} * perRow * sizeof(float),
                                   metal::BufferStorage::Shared, label);
   };
   impl.predictionScores = predictionBuffer(shape.routerWidth(), "experts/prediction-scores");
@@ -1537,9 +1551,11 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   const uint32_t rounds = static_cast<uint32_t>((routable + perRound - 1) / perRound);
   // A cycle's load predicts the next block's routes, when its experts
   // stream: that block's routing of this block's input, over the rows the
-  // step routes.
+  // step routes. So does a longer prefill chunk's within predictionRows.
   const bool cycle = Impl::cycleLoad(rows);
-  const bool predicted = cycle && block + 1 < impl.blocks.size() && impl.streams(block + 1);
+  const bool predictedChunk =
+      !cycle && use == LoadUse::Prefill && parts.size() == 1 && rows <= impl.geometry.predictionRows;
+  const bool predicted = (cycle || predictedChunk) && block + 1 < impl.blocks.size() && impl.streams(block + 1);
   Impl::RoutedRows routed;
   if (predicted) {
     // Only prompts of more than a chunk's rows, which a cycle's load never
@@ -1596,8 +1612,9 @@ void ExpertStore::addLoad(metal::CommandGraph &graph, std::span<const ops::MoeLo
   // GPU has repacked the last round, the next block's experts are read ahead
   // into the whole staging, while the GPU runs this block's experts and the
   // next block's mixing, as many as the next load would otherwise read
-  // with the GPU waiting.
-  if (impl.longChunk(rows) && block + 1 < impl.blocks.size() && impl.streams(block + 1))
+  // with the GPU waiting. A predicted chunk's likely ones are read already,
+  // from its last staged round on.
+  if (!predictedChunk && impl.longChunk(rows) && block + 1 < impl.blocks.size() && impl.streams(block + 1))
     graph.host([impl = impl_, block, use] { impl->readBlockAhead(block + 1, use); }, timed,
                metal::HostStepGpu::Idle, startAhead);
 }
