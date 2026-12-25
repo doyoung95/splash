@@ -791,6 +791,89 @@ void hyperMixUpTest(MetalBackend &backend, bool exact) {
                                " on the prefill tile");
 }
 
+// A mix's two projections with its low step and stream average inside (Linear::addHyperTables, Apple7/8's register
+// tile) against the four dispatches apart: the mixed rows and the next projection's table and sums, bit for bit
+// (`exact`), at one to eight rows and every K split of the down projection, over random values and a row of zeros.
+void hyperTablesTest(MetalBackend &backend, bool exact) {
+  std::mt19937 rng(41);
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::Off, ops::StepKind::Decode);
+  if (!linear.calibration().simdgroupMma) return;
+  const auto zeroed = [&](uint64_t bytes) {
+    MetalBuffer buffer = scratch(backend, std::max<uint64_t>(bytes, 16));
+    std::memset(buffer.contents(), 0, buffer.sizeBytes());
+    return buffer;
+  };
+  const auto projection = [&](uint32_t format, uint32_t outputs, uint32_t inputs) {
+    const auto f = gguf_reference::Fmt(format);
+    const gguf_reference::Packed planes =
+        gguf_reference::repack(f, gguf_reference::makeNative(f, outputs, inputs, rng), outputs, inputs, nullptr);
+    ops::BlockWeights blocks;
+    blocks.segments.push_back(ops::QuantizedSegment::planes(
+        format, outputs, inputs, upload(backend, planes.w0),
+        kQuantFormats[format].plane1_bytes ? upload(backend, planes.w1) : MetalBuffer{}, upload(backend, planes.meta)));
+    return ops::Projection(outputs, inputs, std::move(blocks));
+  };
+  constexpr uint32_t kStored = GGUF_TABLE16_ROWS;
+  constexpr auto kTable = ops::LinearInput::Table16F;
+  bool ok = true, policyTakes = true;
+  uint32_t runs = 0;
+  // Flash-Next's rank of 320 is no whole Q4_K coefficient unit, which the register tile takes.
+  for (const model::Qwen4ExpLayout &layout : {model::kQwen4_35BLayout}) {
+    const uint32_t rank = layout.hyperRank, width = layout.streamWidth(), hidden = layout.hiddenSize;
+    const ops::Projection down = projection(GGUF_FMT_Q80, rank, width), up = projection(GGUF_FMT_Q4K, width, rank);
+    const ops::HyperShape shape{hidden, kStreams, rank};
+    std::vector<float> values = randoms(rng, uint64_t{kStored} * width, 1.0f);
+    std::fill_n(values.begin() + width, width, 0.0f);
+    const MetalBuffer normalized = upload(backend, bf16s(values));
+    for (uint32_t rows = 1; rows <= kStored; ++rows) {
+      if (rows > GGUF_COLUMN_ROWS)
+        policyTakes &= ops::Linear::takesHyperTables(linear.plan(down, rows), down, linear.plan(up, rows), up);
+      for (uint32_t splits = 1; splits <= ops::LinearConfig::kMaximumSplits; splits *= 2)
+        for (const ops::LinearInput next : {ops::LinearInput::Plain, kTable}) {
+          const auto plan = [&](const ops::Projection &p, uint32_t s) {
+            return ops::Linear::plan({{p.outputSize, p.inputSize}, rows, ops::LinearEpilogue::None},
+                                     {.tile = ops::LinearTile::GgufRegister, .splits = s, .fp32Table = true},
+                                     ops::FloatOutput::BFloat16);
+          };
+          const ops::LinearPlan downPlan = plan(down, splits), upPlan = plan(up, 1);
+          const ops::LinearScratchSize size = downPlan.scratchSize();
+          MetalBuffer mixed[2], tables[2], sums[2];
+          for (const bool together : {false, true}) {
+            const ops::LinearScratch space{zeroed(size.input), zeroed(size.sums), zeroed(size.partials),
+                                           zeroed(size.counters)};
+            const MetalBuffer gate = zeroed(uint64_t{kStored} * width * 2), low = zeroed(uint64_t{kStored} * rank * 2);
+            mixed[together] = zeroed(uint64_t{rows} * hidden * 2), tables[together] = space.input,
+            sums[together] = space.sums;
+            CommandGraph graph;
+            if (together) {
+              linear.addHyperTables(graph, normalized, gate, mixed[1], space, down, downPlan, up, upPlan, next);
+            } else {
+              linear.add(graph, {.input = normalized, .output = low, .scratch = space}, down, downPlan);
+              ops::PreparedInput prepared = ops::HyperConnection::addLow(graph, low, shape, rows, space, kTable);
+              linear.add(graph, {.input = low, .output = gate, .scratch = space, .prepared = std::move(prepared)}, up,
+                         upPlan);
+              ops::HyperConnection::addMix(graph, normalized, gate, mixed[0], shape, rows, space, next);
+            }
+            run(backend, graph);
+          }
+          ++runs;
+          const bool table = next == kTable;
+          if (sameValues(exact, mixed[0], mixed[1], uint64_t{rows} * hidden * 2) &&
+              (!table || (sameValues(exact, tables[0], tables[1], ops::tableBytes(hidden, kStored, kTable), true) &&
+                          sameValues(exact, sums[0], sums[1], ops::tableSumsBytes(kTable, hidden, kStored), true))))
+            continue;
+          ok = false;
+          std::cout << "  [" << width << " x " << rank << "], " << rows << " rows, " << splits << " splits, "
+                    << (table ? "a table" : "no table") << " after it, differs\n";
+        }
+    }
+  }
+  check(policyTakes, "hyper tables: the policy's plans of three to eight rows take them");
+  check(ok && runs, "hyper low and mix inside the register tile: rows and next table " +
+                        std::string(exact ? "bit for bit" : "close to (instrumented)") + " the dispatches apart, " +
+                        std::to_string(runs) + " plans");
+}
+
 // Vectorized MoE combine (moe_combine_vec) against scalar moe_combine across
 // decode and prefill row counts, including skipped (~0u) routes: bit for bit.
 void moeCombineVecTest(MetalBackend &backend, bool exact) {
@@ -3655,6 +3738,7 @@ int main(int argc, const char *argv[]) {
         }
         hyperLowTest(backend, true);
         hyperMixUpTest(backend, true);
+        hyperTablesTest(backend, true);
         moeCombineVecTest(backend, true);
       } else {
         hyperTest(backend, kHidden, kRank);
@@ -3667,6 +3751,7 @@ int main(int argc, const char *argv[]) {
         }
         hyperLowTest(backend, exact);
         hyperMixUpTest(backend, exact);
+        hyperTablesTest(backend, exact);
         moeCombineVecTest(backend, exact);
         pleTest(backend);
         // A chain of four, a branch off row 1 and one off the anchor,

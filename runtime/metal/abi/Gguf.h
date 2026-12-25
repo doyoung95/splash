@@ -311,6 +311,14 @@ struct GgufDecodeParams {
   uint32_t spread;      // staged tile: 1 = each column tile starts its K walk at its own step, 0 = lockstep
 };
 static_assert(sizeof(GgufDecodeParams) == 20, "GGUF decode parameters are 20 bytes on both sides");
+// A hyper-connection mix's projections on the register tile (Linear::addHyperTables): the tile's, and the mix's rows.
+struct GgufHyperParams {
+  GgufDecodeParams decode;
+  uint32_t rows;
+};
+// The up projection's threadgroup there: half a register tile of each stream.
+#define GGUF_HYPER_MIX_COLUMNS (GGUF_TILE_COLUMNS / 2u)
+#define GGUF_HYPER_MIX_THREADS (2u * GGUF_REGISTER_THREADS)
 
 // Decode of a fused projection: up to three column segments of any formats in
 // one dispatch, tiles in segment order.

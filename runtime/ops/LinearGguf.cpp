@@ -1189,6 +1189,63 @@ bool Linear::takesHyperMix(const LinearPlan &plan, const Projection &p) noexcept
          p.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;
 }
 
+bool Linear::takesHyperTables(const LinearPlan &downPlan, const Projection &down, const LinearPlan &upPlan,
+                              const Projection &up) noexcept {
+  const auto takes = [](const LinearPlan &plan, const Projection &p, uint32_t format) {
+    const LinearConfig &config = plan.configuration();
+    const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+    return config.tile == LinearTile::GgufRegister && config.fp32Table && plan.input() == LinearInput::Table16F &&
+           plan.workload().rows <= GGUF_TABLE16_ROWS && plan.workload().epilogue == LinearEpilogue::None &&
+           plan.destination() == FloatOutput::BFloat16 && !p.lora && !p.planeInputs() && segments.size() == 1 &&
+           segments.front().formatId == format && !segments.front().columnOffset &&
+           quant_register_tensor(format, p.inputSize);
+  };
+  return takes(downPlan, down, GGUF_FMT_Q80) && takes(upPlan, up, GGUF_FMT_Q4K) &&
+         upPlan.configuration().splits == 1 && down.outputSize == up.inputSize &&
+         down.outputSize % GGUF_TILE_COLUMNS == 0 && down.inputSize == up.outputSize &&
+         up.outputSize % (HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_TILE_COLUMNS) == 0;
+}
+
+PreparedInput Linear::addHyperTables(metal::CommandGraph &graph, metal::MetalBuffer normalized,
+                                     metal::MetalBuffer gate, metal::MetalBuffer output, const LinearScratch &scratch,
+                                     const Projection &down, const LinearPlan &downPlan, const Projection &up,
+                                     const LinearPlan &upPlan, LinearInput next) const {
+  if (!mma() || !takesHyperTables(downPlan, down, upPlan, up) ||
+      (next != LinearInput::Plain && next != LinearInput::Table16F))
+    throw std::invalid_argument("the register tile does not take this hyper-connection mix");
+  const uint32_t rows = downPlan.workload().rows, width = up.outputSize, rank = up.inputSize,
+                 hidden = width / HYPER_CONNECTION_MAXIMUM_STREAMS, splits = downPlan.configuration().splits;
+  if (upPlan.workload().rows != rows) throw std::invalid_argument("a hyper-connection mix's plans hold its rows");
+  requireBytes(normalized, uint64_t{rows} * width * sizeof(uint16_t), "hyper-connection normalized");
+  requireBytes(output, uint64_t{rows} * hidden * sizeof(uint16_t), "hyper-connection mix");
+  requireTableScratch(scratch, LinearInput::Table16F, width, rows);
+  const uint64_t table = tableBytes(rank, GGUF_TABLE16_ROWS, LinearInput::Table16F),
+                 sums = tableSumsBytes(LinearInput::Table16F, rank, rows);
+  requireBytes(gate, table + sums, "hyper-connection low table");
+  const metal::MetalBuffer low = gate.view(0, table), lowSums = gate.view(table, sums);
+  const LinearScratchSize size = downPlan.scratchSize();
+  if (splits > 1) {
+    requireBytes(scratch.partials, size.partials, "hyper-connection down partials");
+    requireBytes(scratch.counters, size.counters, "hyper-connection down counters");
+  }
+  const QuantizedSegment &d = down.blocks().segments.front(), &u = up.blocks().segments.front();
+  graph.add("decode_linear_gguf_prepare_f", {normalized, scratch.input, scratch.sums}, width, {width / 32, 1, 1},
+            {128, 1, 1});
+  graph.add("gguf_decode_sgf_q80_l1_l",
+            {scratch.input, scratch.sums, d.plane0, d.plane1Slot(), d.meta, low, lowSums,
+             splits > 1 ? scratch.partials : low, splits > 1 ? scratch.counters : lowSums},
+            GgufHyperParams{{width, splits, rank, 0, 0}, rows}, {rank / GGUF_TILE_COLUMNS, splits, 1},
+            {GGUF_REGISTER_THREADS, 1, 1});
+  const bool prepares = next == LinearInput::Table16F;
+  graph.add(prepares ? "gguf_decode_sgf_q4k_l1_u_table16f" : "gguf_decode_sgf_q4k_l1_u",
+            {low, lowSums, u.plane0, u.plane1Slot(), u.meta, output, normalized, prepares ? scratch.input : output,
+             prepares ? scratch.sums : output},
+            GgufHyperParams{{rank, 1, width, 0, 0}, rows}, {hidden / GGUF_HYPER_MIX_COLUMNS, 1, 1},
+            {GGUF_HYPER_MIX_THREADS, 1, 1});
+  if (!prepares) return {};
+  return {std::move(output), next};
+}
+
 FloatPlan Linear::floatPlan(uint32_t rows, const QuantizedSegment &segment) const noexcept {
   return selectFloatPlan(calibration_, rows, segment.outputSize, segment.formatId, segment.inputSize);
 }

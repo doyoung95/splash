@@ -14,7 +14,9 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <variant>
 
@@ -200,6 +202,14 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   // dispatch. Else it runs apart, into the up projection's table where that
   // reads one.
   const ops::LinearPlan downPlan = linear.plan(hyper.down, step.rows), upPlan = linear.plan(hyper.up, step.rows);
+  // Apple7/8's register tile takes both steps, unless SPLASH_HYPER_TABLES=0 is set.
+  static const bool hyperTables = [] {
+    const char *set = std::getenv("SPLASH_HYPER_TABLES");
+    return !set || std::string_view(set) != "0";
+  }();
+  if (hyperTables && ops::Linear::takesHyperTables(downPlan, hyper.down, upPlan, hyper.up))
+    return linear.addHyperTables(step.graph, h.normalized, h.gate, std::move(output), scratch, hyper.down, downPlan,
+                                 hyper.up, upPlan, next);
   const bool lowInDown =
       upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
   linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch}, hyper.down,

@@ -397,13 +397,15 @@ template <class F, bool F32 = false> inline Coef<F> coefficient(CoefSource<F> sr
 // L request lanes of eight rows, one K partition (tg.y) of `splits`, into bf16 rows or, for the epilogue
 // GGUF_DECODE_FLOAT32, fp32 ones (gguf_decode_store). F32 widens the operands for Apple7/8, whose instances pass
 // their epilogue as a literal and say in Float32Out whether it is GGUF_DECODE_FLOAT32.
-template <class F, uint L, bool F32 = false, bool Float32Out = false>
-inline void decode(device const TableElem<F32> *table, device const float *sums, device uchar *w0,
+// Gather keeps the bf16 rows in the threadgroup instead ([8 rows][Gather columns]); `first_column` is the
+// tile's column the simdgroups start at. Whether this threadgroup, its tile's last partition, finished the sums.
+template <class F, uint L, bool F32 = false, bool Float32Out = false, uint Gather = 0>
+inline bool decode(device const TableElem<F32> *table, device const float *sums, device uchar *w0,
                    device uchar *w1, device uchar *meta, device bfloat *out,
                    device coherent(device) float *partials, device atomic_uint *counters,
                    device const bfloat *aux, const GgufDecodeParams p, uint epilogue, uint2 tg, uint tid, uint sg,
                    uint lane, threadgroup const LutPair<F, F32> *lut, threadgroup Coef<F> *coefs,
-                   threadgroup uint *arrival) {
+                   threadgroup uint *arrival, threadgroup bfloat *gathered = nullptr, uint first_column = 0) {
   typedef Shape<F, F32> S;
   typedef Coef<F> C;
   constexpr uint FG = 4 / S::CG;  // fragments per chain
@@ -413,7 +415,8 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
   const uint u0 = tg.y * units / splits, u1 = (tg.y + 1) * units / splits;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   const uint fm = l.fm, fn = l.fn, c = fn / 2;
-  const uint base = tg.x * GGUF_TILE_COLUMNS + sg * GGUF_REGISTER_COLUMNS, plane_tile = base / QUANT_TILE_ROWS,
+  const uint base = tg.x * GGUF_TILE_COLUMNS + first_column + sg * GGUF_REGISTER_COLUMNS,
+             plane_tile = base / QUANT_TILE_ROWS,
              plane_row = base % QUANT_TILE_ROWS;
   constexpr uint NC = GGUF_REGISTER_COLUMNS;
   threadgroup C *cu = coefs + sg * NC * S::J;
@@ -712,7 +715,7 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
         slot[0] = acc[r][nf].x;
         slot[stride] = acc[r][nf].y;
       }
-    if (!split_arrive_last(counter, splits, tid, arrival)) return;
+    if (!split_arrive_last(counter, splits, tid, arrival)) return false;
     if constexpr (F32 && L <= 3) {
       // Apple7/8 (1-3 lanes): batch 4 splits' partial loads together before
       // adding them in split order from zero (bitwise identical to split_sum,
@@ -777,9 +780,13 @@ inline void decode(device const TableElem<F32> *table, device const float *sums,
 #pragma unroll
       for (uint i = 0; i < 2; ++i) {
         const ulong at = ulong(r * 8 + fn + i) * p.out_stride + column;
-        gguf_decode_store(out, acc[r][nf][i], aux, at, epilogue);
+        if constexpr (Gather != 0)
+          gathered[(r * 8 + fn + i) * Gather + sg * GGUF_REGISTER_COLUMNS + nf * 8 + fm] =
+              bfloat(acc[r][nf][i]);
+        else gguf_decode_store(out, acc[r][nf][i], aux, at, epilogue);
       }
     }
+  return true;
 }
 
 // Gate and up in one pass: grid {columns / 32, splits}, each simdgroup's fragment nf=0 is 8 gate columns,
@@ -1152,6 +1159,93 @@ QUANT_REGISTER_FORMATS(GGUF_SGF_FORMAT)
 #undef GGUF_SGF_LANES
 #undef GGUF_SGF_EPILOGUES
 #undef GGUF_SGF_GATE_UP_KERNEL
+
+// A hyper-connection mix of up to eight rows in its two projections' dispatches (Linear::addHyperTables): the down
+// projection stores its low step (EpHyperLow) as the up projection's table, and the up projection the streams' mean,
+// with the next projection's table where that reads one. The up's threadgroup holds half a tile of each stream, so as
+// many simdgroups run at once as on the plain tile.
+kernel void gguf_decode_sgf_q80_l1_l(device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],
+                                     device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]],
+                                     device uchar *meta [[buffer(4)]], device float *low [[buffer(5)]],
+                                     device float *low_sums [[buffer(6)]],
+                                     device coherent(device) float *partials [[buffer(7)]],
+                                     device atomic_uint *counters [[buffer(8)]],
+                                     constant GgufHyperParams &p [[buffer(9)]],
+                                     uint2 tg [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]]) {
+  typedef gguf_sg::F32Format<FmtQ80>::type F;
+  threadgroup gguf_sg::LutPair<F, true> lut[gguf_sg::kLutEntries<F, true>];
+  threadgroup gguf_sg::Coef<F> coefs[gguf_sg::kCoefs<F, true>];
+  threadgroup uint arrival;
+  threadgroup bfloat values[GGUF_TABLE16_ROWS * GGUF_TILE_COLUMNS];
+  gguf_sg::lut_table<F, true>(lut, tid, GGUF_REGISTER_THREADS);
+  if (!gguf_sg::decode<F, 1, true, false, GGUF_TILE_COLUMNS>(table, sums, w0, w1, meta, nullptr, partials, counters,
+                                                             nullptr, p.decode, GGUF_DECODE_PLAIN, tg, tid, sg, lane,
+                                                             lut, coefs, &arrival, values))
+    return;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint row = sg; row < p.rows; row += GGUF_REGISTER_THREADS / 32) {
+    threadgroup const bfloat *x = values + row * GGUF_TILE_COLUMNS + 2 * lane;
+    gguf_sg::Table16F::write(low, low_sums, p.decode.out_stride, tg.x, row, lane,
+                             gguf_epilogue<EpHyperLow>(float(x[0]), nullptr, 0),
+                             gguf_epilogue<EpHyperLow>(float(x[1]), nullptr, 0));
+  }
+}
+template <class F, bool Next>
+inline void decode_hyper_mix(device const float *table, device const float *sums, device uchar *w0, device uchar *w1,
+                             device uchar *meta, device bfloat *mixed, device const bfloat *normalized,
+                             device float *next, device float *next_sums, const GgufHyperParams p, uint tile, uint tid,
+                             uint sg, uint lane, threadgroup gguf_sg::LutPair<F, true> *lut,
+                             threadgroup gguf_sg::Coef<F> *coefs, threadgroup uint *arrival,
+                             threadgroup bfloat *values) {
+  constexpr uint Streams = HYPER_CONNECTION_MAXIMUM_STREAMS, Columns = GGUF_HYPER_MIX_COLUMNS;
+  constexpr uint Groups = Columns / GGUF_REGISTER_COLUMNS, Values = GGUF_TABLE16_ROWS * Columns;
+  static_assert(Values == GGUF_HYPER_MIX_THREADS && Columns == 32, "a simdgroup per row of the mix");
+  static_assert(GGUF_TABLE16_SPAN_INPUTS == 2 * Columns, "a tile is half a span");
+  const uint hidden = p.decode.out_stride / Streams, stream = sg / Groups, odd = tile % 2;
+  gguf_sg::lut_table<F, true>(lut, tid, GGUF_HYPER_MIX_THREADS);
+  gguf_sg::decode<F, 1, true, false, Columns>(
+      table, sums, w0, w1, meta, nullptr, nullptr, nullptr, nullptr, p.decode, GGUF_DECODE_PLAIN,
+      uint2(stream * (hidden / GGUF_TILE_COLUMNS) + tile / 2, 0), tid, sg % Groups, lane, lut,
+      coefs + stream * (gguf_sg::kCoefs<F, true> / 2), arrival, values + stream * Values, odd * Columns);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint row = sg, d = tile * Columns + lane;
+  if (row >= p.rows) return;
+  device const bfloat *x = normalized + ulong(row) * p.decode.out_stride + d;
+  float sum = 0.0f;
+#pragma unroll
+  for (uint s = 0; s < Streams; ++s)
+    sum = hyper_mix_accum(sum, float(x[s * hidden]), float(values[s * Values + tid]));
+  const bfloat value = hyper_mix_finish(sum);
+  mixed[ulong(row) * hidden + d] = value;
+  if constexpr (Next) {
+    // The span's lanes of this half: 16, whose sums pair no lane past them.
+    const bfloat a = bfloat(simd_shuffle(float(value), ushort(2 * lane % 32))),
+                 b = bfloat(simd_shuffle(float(value), ushort(2 * lane % 32 + 1)));
+    if (lane < 16) gguf_sg::Table16F::write(next, next_sums, hidden, tile / 2, row, lane + 16 * odd, a, b);
+  }
+}
+#define GGUF_SGF_HYPER_MIX_KERNEL(Name, Next)                                                                     \
+  kernel void Name(device const float *table [[buffer(0)]], device const float *sums [[buffer(1)]],               \
+                   device uchar *w0 [[buffer(2)]], device uchar *w1 [[buffer(3)]],                                \
+                   device uchar *meta [[buffer(4)]], device bfloat *mixed [[buffer(5)]],                          \
+                   device const bfloat *normalized [[buffer(6)]], device float *next [[buffer(7)]],               \
+                   device float *next_sums [[buffer(8)]], constant GgufHyperParams &p [[buffer(9)]],              \
+                   uint tile [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],          \
+                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {         \
+    typedef gguf_sg::F32Format<FmtQ4K>::type F;                                                                   \
+    threadgroup gguf_sg::LutPair<F, true> lut[gguf_sg::kLutEntries<F, true>];                                     \
+    threadgroup gguf_sg::Coef<F> coefs[HYPER_CONNECTION_MAXIMUM_STREAMS * gguf_sg::kCoefs<F, true> / 2];          \
+    threadgroup uint arrival;                                                                                     \
+    threadgroup bfloat values[HYPER_CONNECTION_MAXIMUM_STREAMS * GGUF_HYPER_MIX_THREADS];                         \
+    decode_hyper_mix<F, Next>(table, sums, w0, w1, meta, mixed, normalized, next, next_sums, p, tile, tid, sg,    \
+                              lane, lut, coefs, &arrival, values);                                                \
+  }
+GGUF_SGF_HYPER_MIX_KERNEL(gguf_decode_sgf_q4k_l1_u, false)
+GGUF_SGF_HYPER_MIX_KERNEL(gguf_decode_sgf_q4k_l1_u_table16f, true)
+#undef GGUF_SGF_HYPER_MIX_KERNEL
 #undef GGUF_SGF_KERNEL
 
 // Fused projections (qkv|z|ab, q|k|v): up to three column segments of any

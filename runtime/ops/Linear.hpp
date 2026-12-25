@@ -655,6 +655,19 @@ public:
   // policy plans a HyperMix workload as it plans the plain one, so its gate
   // sums and stream average match the two dispatches bit for bit.
   [[nodiscard]] static bool takesHyperMix(const LinearPlan &plan, const Projection &projection) noexcept;
+  // Whether addHyperTables runs a mix's projections at these plans: Apple7/8's
+  // register tile of up to eight rows, a Q8_0 down and an unsplit Q4_K up.
+  [[nodiscard]] static bool takesHyperTables(const LinearPlan &downPlan, const Projection &down,
+                                             const LinearPlan &upPlan, const Projection &up) noexcept;
+  // A hyper-connection mix's down projection, low step, up projection and
+  // stream average in two dispatches, which would else be four, bit for bit:
+  // `normalized` rows to `output`, with the `next` table (Plain for none) in
+  // `scratch`. `gate` holds the up projection's table between the two, as the
+  // down projection still reads its own in `scratch`.
+  PreparedInput addHyperTables(metal::CommandGraph &graph, metal::MetalBuffer normalized, metal::MetalBuffer gate,
+                               metal::MetalBuffer output, const LinearScratch &scratch, const Projection &down,
+                               const LinearPlan &downPlan, const Projection &up, const LinearPlan &upPlan,
+                               LinearInput next) const;
   // The plan of a hyper-connection mix's up projection of `rows` rows with the
   // stream average as its epilogue (HyperMix), where a tile takes it: the
   // policy's of the plain projection, but the prefill tile's where that runs
