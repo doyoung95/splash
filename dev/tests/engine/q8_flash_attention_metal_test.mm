@@ -745,13 +745,18 @@ Dispatch dispatch(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLCompute
   return dispatch(device, queue, split, reduce, data, lanes, invalidate);
 }
 
+// Each check runs in an autorelease pool of its own: a command buffer, which
+// holds every buffer it binds, and any buffer whose contents are read
+// (NS_RETURNS_INNER_POINTER) go to the pool, and the test's one pool would keep
+// them all to its end.
+
 // A tile's split and reduce write nothing, neither scratch nor output, for a
 // lane of no splits or of more than kAttentionMaximumSplits, the count a
 // dense tile reads from its dispatch's list (attention_step_splits writes it
 // on the device) and a sparse one from its sequence, nor for a layer of no
 // pages: the guards of every decode step's tiles, and of Apple9's prompt
 // chunks.
-void invalidParams(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipelines &pipelines, Shape shape) {
+void invalidParams(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipelines &pipelines, Shape shape) { @autoreleasepool {
   Case data = makeCase(device, shape, 33, kRows, 32);
   fill(data);
   const auto check = [&](const std::string &what, const Invalidate &invalidate) {
@@ -768,7 +773,7 @@ void invalidParams(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipeli
           });
   check("a layer of no pages",
         [](SplashAttentionParams &params, SplashAttentionSplits &) { params.kv.extent_pages = 0; });
-}
+}}
 
 // The BF16 quality gate measures Q8 quantization fidelity on the synthetic
 // pattern and is calibrated for short histories; long-history cases exercise
@@ -937,7 +942,7 @@ void requireIdentical(const std::string &pipeline, const Case &data,
 // parents, and a sibling of a row in a block it selects is never among its
 // keys.
 void treeAgainstChains(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipelines &pipelines, Shape shape,
-                       uint32_t committed, uint32_t splits, bool qualityGate) {
+                       uint32_t committed, uint32_t splits, bool qualityGate) { @autoreleasepool {
   constexpr uint32_t kBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
   constexpr std::array<int, kRows> kParents{-1, 0, 1, 2, 0, 4, 1, 6};
   std::vector<SplashTreeRow> tree;
@@ -1022,7 +1027,7 @@ void treeAgainstChains(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pi
   std::cout << name << " committed=" << committed << " values=" << compared << " differing=" << differing
             << " worst_in_bf16_steps_of_the_row=" << worst << '\n';
   require(worst <= 1.0f, "a tree row's attention departs from its path's chain by more than its rounding");
-}
+}}
 
 // Lanes of 16, 5, 9 and 12 rows of a verify block's bound, two tiles a lane,
 // packed by their first rows (0, 16, 21 and 30) after the same history, each
@@ -1032,7 +1037,7 @@ void treeAgainstChains(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pi
 // a lane that took its tree rows at another row than its first (lanes 2 and 3
 // at lane x 16) attends another lane's tree or a chain.
 void raggedTrees(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipelines &pipelines, Shape shape,
-                 uint32_t committed, uint32_t splits, bool qualityGate) {
+                 uint32_t committed, uint32_t splits, bool qualityGate) { @autoreleasepool {
   constexpr uint32_t kBound = SPLASH_TARGET_VERIFY_ROWS;
   // A chain with a branch off row 2 at row 8, two children a row, a chain
   // with branches off rows 1 and 4, and two children a row again.
@@ -1068,7 +1073,7 @@ void raggedTrees(id<MTLDevice> device, id<MTLCommandQueue> queue, const Pipeline
             name + ": lane " + std::to_string(lane) + " of a packed step attends otherwise than alone");
     first += lanes[lane].rows;
   }
-}
+}}
 
 
 // A case whose rows' running maxima grow on later pages of a split, each
@@ -1093,7 +1098,7 @@ void runCase(id<MTLDevice> device, id<MTLCommandQueue> queue,
              const Pipelines &pipelines, Shape shape,
              uint32_t committed, uint32_t activeRows, uint32_t width,
              bool qualityGate = true, uint32_t splits = 32,
-             bool qsa = false, bool tree = false, void (*prepare)(Case &) = nullptr) {
+             bool qsa = false, bool tree = false, void (*prepare)(Case &) = nullptr) { @autoreleasepool {
   require(width >= 1 && width <= 4 && activeRows >= 1 && activeRows <= kRows &&
               splits <= kAttentionMaximumSplits,
           "invalid attention case");
@@ -1128,14 +1133,14 @@ void runCase(id<MTLDevice> device, id<MTLCommandQueue> queue,
               name + "_repeat");
   requireIdentical(name, data, width, first, repeat, "attention repeat");
   requireIdentical(name, data, width, first, run(oneExtent), "attention over one extent");
-}
+}}
 
 // Isolate the merge from QK/PV: large differences in maxima, cancellation,
 // ragged split counts and inactive rows exercise the reduction of a tile of
 // eight active rows or fewer, which writes the active rows alone.
 void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
                  id<MTLLibrary> library, Shape shape, uint32_t splits,
-                 uint32_t activeRows) {
+                 uint32_t activeRows) { @autoreleasepool {
   const uint32_t m = shape.fusedRows(), d = kHeadDimension;
   auto partials = makeBuffer(device, uint64_t{shape.kvHeads} * splits * m * d * 4);
   auto stats = makeBuffer(device, uint64_t{shape.kvHeads} * splits * m * 2 * 4);
@@ -1241,7 +1246,7 @@ void checkReduce(id<MTLDevice> device, id<MTLCommandQueue> queue,
                         .block_stride = 0,
                         .block_list = 0};
   check(reduce(params));
-}
+}}
 
 void run(const char *libraryPath) {
   testContract();
