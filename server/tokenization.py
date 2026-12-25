@@ -568,9 +568,7 @@ class PromptTokenizer:
             # Past the context the IDs of a long text may be its slices'
             # (_part_ids), which no later prompt may reuse.
             if len(prefix) <= _BATCH_CHARS or len(tokens) <= self.max_context:
-                self._keep(
-                    salt, key, prefix, array("I", tokens), char_ends, token_ends
-                )
+                self._keep(salt, key, prefix, array("I", tokens), char_ends, token_ends)
         tokens.extend(self.tokens(text[boundary:]))
         return tokens
 
