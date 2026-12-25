@@ -235,11 +235,17 @@ OPTIONS = {
         {"0": 0.0, "0.05": 0.05, "1": 1.0},
         ("1.5", "-0.1", "nan", "bad"),
     ),
-    "--expert-keep": values("--expert-keep", {"1": 1, "4": 4, "8": 8}, ("0", "9", "-1", "4.5", "bad")),
-    "--expert-reference": values(
-        "--expert-reference", {"0": 0, "8": 8, "16": 16, "64": 64}, ("4", "65", "-8", "bad")
+    "--expert-keep": values(
+        "--expert-keep", {"1": 1, "4": 4, "8": 8}, ("0", "9", "-1", "4.5", "bad")
     ),
-    "--expert-protect": values("--expert-protect", {"0": 0, "2": 2, "8": 8}, ("9", "-1", "bad")),
+    "--expert-reference": values(
+        "--expert-reference",
+        {"0": 0, "8": 8, "16": 16, "64": 64},
+        ("4", "65", "-8", "bad"),
+    ),
+    "--expert-protect": values(
+        "--expert-protect", {"0": 0, "2": 2, "8": 8}, ("9", "-1", "bad")
+    ),
     "--expert-free-resident": values(
         "--expert-free-resident", {"on": "on", "off": "off"}, ("", "auto", "ON", "true")
     ),

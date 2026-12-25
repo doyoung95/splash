@@ -437,12 +437,7 @@ class PromptTokenizationTests(unittest.TestCase):
                 ]
             ),
         )
-        self.assertTrue(
-            all(
-                len(call.args[0]) < 4096
-                for call in encode.call_args_list
-            )
-        )
+        self.assertTrue(all(len(call.args[0]) < 4096 for call in encode.call_args_list))
 
     def test_a_longer_branch_must_also_share_the_earlier_messages(self):
         end = QWEN.message_boundary
