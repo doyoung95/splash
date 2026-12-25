@@ -1367,15 +1367,15 @@ def request_fingerprint(request: RequestFrame) -> bytes:
     """The SHA-256 of what a request asks the engine, which its retries share:
     every field but those _UNFINGERPRINTED names."""
     digest = hashlib.sha256()
-    for field in fields(RequestFrame):
-        if field.name in _UNFINGERPRINTED:
+    for entry in fields(RequestFrame):
+        if entry.name in _UNFINGERPRINTED:
             continue
-        value = getattr(request, field.name)
-        if field.name in _TOKEN_FIELDS:
-            digest.update(f"{field.name}:{len(value)}:".encode())
+        value = getattr(request, entry.name)
+        if entry.name in _TOKEN_FIELDS:
+            digest.update(f"{entry.name}:{len(value)}:".encode())
             digest.update(array.array("I", value))
         else:
-            digest.update(f"{field.name}:{value!r};".encode())
+            digest.update(f"{entry.name}:{value!r};".encode())
     return digest.digest()
 
 
