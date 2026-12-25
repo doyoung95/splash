@@ -158,6 +158,10 @@ class ModelFamily:
     text_fallback: bool = False
     # Whether its models run a looped adapter's passes (--loop-adapter).
     loops: bool = False
+    # Whether a softmax routes its experts, the only router whose decode steps
+    # take --expert-keep and the options beside it (runtime/ops/MoE.cpp); a
+    # sigmoid's route as ever.
+    softmax_experts: bool = False
     # The drafts the family named before draft_repo, newest first. Where its
     # draft can come only from the Hub cache and the cache lacks it or holds
     # it in part, the first of them the cache holds whole stands in
@@ -175,7 +179,11 @@ class ModelFamily:
 FAMILIES = (
     ModelFamily("Qwen3.8-27B", "incoai/Qwen3.8-27B-DFlash2", QWEN, QWEN_SAMPLING),
     ModelFamily(
-        "Qwen3.6-35B-A3B", "incoai/Qwen3.6-35B-A3B-DFlash2", QWEN, QWEN_SAMPLING
+        "Qwen3.6-35B-A3B",
+        "incoai/Qwen3.6-35B-A3B-DFlash2",
+        QWEN,
+        QWEN_SAMPLING,
+        softmax_experts=True,
     ),
     # Its fine-tune Ornith-1.5-122B is the family too, and the draft
     # released for it the family's.
@@ -184,12 +192,14 @@ FAMILIES = (
         "incoai/Ornith-1.5-122B-DFlash2",
         QWEN,
         QWEN3_5_122B_SAMPLING,
+        softmax_experts=True,
     ),
     ModelFamily(
         "Qwen3.8-Flash-Next",
         "incoai/Qwen3.8-Flash-Next-DFlash2",
         QWEN,
         QWEN_SAMPLING,
+        softmax_experts=True,
     ),
     # Flash-Next's architecture at Qwen3.6-35B-A3B's sizes. Its DFlash2
     # draft, incoai's fine-tune of RadixArk's, keeps RadixArk's layout:
@@ -201,6 +211,7 @@ FAMILIES = (
         QWEN,
         QWEN_SAMPLING,
         loops=True,
+        softmax_experts=True,
         former_drafts=("RadixArk/Qwen4-35B-A3B-Dflash2",),
         tokenizer_release=QWEN4_TOKENIZER,
     ),
@@ -277,6 +288,7 @@ def option_report(engine_facts):
             "reasoning_switch": family.chat_format.reasoning_switch,
             "prompt_switches_reasoning": family.chat_format.prompt_switches_reasoning,
             "loops": family.loops,
+            "softmax_experts": family.softmax_experts,
             "thinking_budget": family.chat_format.takes_thinking_budget,
         }
         report[family.name] = {

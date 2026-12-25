@@ -734,7 +734,8 @@ class ServeOption:
     # What a model's family must have for the option to act on it, one of
     # the facts install/families.py reports: a fact of its layout, as the
     # engine gives it (experts, recurrent_state, ple_table, sparse_kv,
-    # dense_ffn), or of its release (vision; reasoning_switch, its chat
+    # dense_ffn), or of its release (vision; softmax_experts, the router of
+    # its experts, ModelFamily.softmax_experts; reasoning_switch, its chat
     # format's effort reaching the model; prompt_switches_reasoning, the
     # effort turning its reasoning on and off; and thinking_budget, whether
     # a thinking budget caps its reasoning, ChatFormat.takes_thinking_budget).
@@ -927,6 +928,7 @@ SERVE_OPTIONS = (
             "changes answers (default: 0, the model's own routing)",
         ),
         engine=EngineArgument("--expert-resident-bias"),
+        needs="softmax_experts",
     ),
     ServeOption(
         "--expert-keep",
@@ -941,6 +943,7 @@ SERVE_OPTIONS = (
             "--expert-reference 0 computes all eight, the model's own routing)",
         ),
         engine=EngineArgument("--expert-keep"),
+        needs="softmax_experts",
     ),
     ServeOption(
         "--expert-reference",
@@ -954,6 +957,7 @@ SERVE_OPTIONS = (
             "ones alone, 0 (default: 8)",
         ),
         engine=EngineArgument("--expert-reference"),
+        needs="softmax_experts",
     ),
     ServeOption(
         "--expert-protect",
@@ -967,6 +971,7 @@ SERVE_OPTIONS = (
             "(default: its first)",
         ),
         engine=EngineArgument("--expert-protect"),
+        needs="softmax_experts",
     ),
     ServeOption(
         "--expert-free-resident",
@@ -979,6 +984,7 @@ SERVE_OPTIONS = (
             "(default: on)",
         ),
         engine=EngineArgument("--expert-free-resident"),
+        needs="softmax_experts",
     ),
     ServeOption(
         "--sparse-kv-memory",

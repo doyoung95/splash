@@ -595,7 +595,7 @@ extension LaunchOption {
             flag: "--expert-protect", title: "Experts always kept",
             help: "Experimental: how many of a token’s best experts “Prefer experts in memory” never replaces.",
             section: .memory, kind: .choice(standard: "1", choices: ["0", "2", "3", "4", "5", "6", "7", "8"].map { ($0, $0) }, custom: nil),
-            requires: [Requirement("Set “Prefer experts in memory”.") { $0["--expert-resident-bias"] != nil }]),
+            requires: [Requirement("Set “Prefer experts in memory”.") { $0["--expert-resident-bias"].flatMap(Double.init) ?? 0 > 0 }]),
         LaunchOption(
             flag: "--ple-memory", title: "PLE table",
             help: "Memory for the per-layer n-gram embedding table of Qwen3.8-Flash-Next and Qwen4-35B-A3B; the rest is read from the SSD. All loads the whole table: 11.5 GB for Qwen4-35B-A3B's 4-bit GGUF, 28.8 GB for Flash-Next's.",

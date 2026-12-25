@@ -163,6 +163,7 @@ struct ServeSettingsTests {
         let off = ServeSettings(values: ["--max-cache-disk": "0", "--language-only": "true", "--disable-ane": "true"])
         let ssd = "Turn on the SSD cache by choosing a size."
         #expect(LaunchOption.options(apple7Or8: true).filter { !$0.applies(off) }.map { [$0.flag, $0.lacks(off)] } == [
+            ["--expert-protect", "Set “Prefer experts in memory”."],
             ["--sparse-kv-memory", ssd], ["--max-cache-disk-writes", ssd], ["--cache-history-spacing", ssd],
             ["--persistent-cache", ssd],
             ["--cache-dir", "Turn on “Keep after stopping”. \(ssd)"],
@@ -172,10 +173,14 @@ struct ServeSettingsTests {
             ["--announce-served-name", "Add a model alias first."],
             ["--max-image-pixels", "Turn off “Text only” to enable vision."],
         ])
+        // A share of 0 prefers none, as off does.
+        let protect = LaunchOption.options(apple7Or8: true).first { $0.flag == "--expert-protect" }
+        #expect(protect?.applies(ServeSettings(values: ["--expert-resident-bias": "0.0"])) == false)
         // Only what it lacks.
         let cacheDir = LaunchOption.options(apple7Or8: true).first { $0.flag == "--cache-dir" }
         #expect(cacheDir?.lacks(ServeSettings(values: ["--persistent-cache": "true", "--max-cache-disk": "0"])) == ssd)
-        let all = ServeSettings(values: ["--persistent-cache": "true", "--served-model-name": "a", "--ane-ffn-share": "0.35"])
+        let all = ServeSettings(values: ["--persistent-cache": "true", "--served-model-name": "a", "--ane-ffn-share": "0.35",
+                                        "--expert-resident-bias": "0.05"])
         #expect(LaunchOption.options(apple7Or8: true).allSatisfy { $0.applies(all) && $0.lacks(all) == nil })
     }
 
@@ -183,7 +188,8 @@ struct ServeSettingsTests {
     /// sparse KV, Neural Engine or thinking switch.
     static let flint = ModelFamily(unusable: ["--language-only", "--state-format", "--cached-states", "--ple-memory", "--ple-file-cache", "--sparse-kv-memory",
                                               "--disable-ane", "--recalibrate-ane", "--ane-ffn-share", "--ane-ffn-minimum-rows", "--max-image-pixels", "--default-reasoning-effort",
-                                              "--strict-thinking"],
+                                              "--strict-thinking", "--expert-keep", "--expert-reference", "--expert-free-resident",
+                                              "--expert-resident-bias", "--expert-protect"],
                                    contextTokens: 262_144, maxContextTokens: 262_144)
     static let moe = ModelFamily(unusable: ["--ple-memory", "--ple-file-cache", "--sparse-kv-memory", "--disable-ane", "--recalibrate-ane",
                                              "--ane-ffn-share", "--ane-ffn-minimum-rows"],
@@ -191,7 +197,8 @@ struct ServeSettingsTests {
     /// Inkling 2's options, as the runtime reports its family: no recurrent state, PLE table,
     /// sparse KV, Neural Engine or thinking switch.
     static let inkling = ModelFamily(unusable: ["--state-format", "--cached-states", "--ple-memory", "--ple-file-cache", "--sparse-kv-memory",
-                                                "--disable-ane", "--recalibrate-ane", "--strict-thinking"],
+                                                "--disable-ane", "--recalibrate-ane", "--strict-thinking", "--expert-keep", "--expert-reference",
+                                                "--expert-free-resident", "--expert-resident-bias", "--expert-protect"],
                                      contextTokens: 1_010_000, maxContextTokens: 1_010_000)
 
     /// One thinking end text serves every model: its `</think>` stands for the close of a model
@@ -234,7 +241,7 @@ struct ServeSettingsTests {
                 .usable(by: Self.flint.weights(quantizable: quantizable)).values.isEmpty)
         }
         #expect(Self.flint.weights(quantizable: true) == Self.flint)
-        #expect(LaunchOptions.options(.memory, for: .unknown).count == 7)
+        #expect(LaunchOptions.options(.memory, for: .unknown).count == 12)
         // Recalibrating the Neural Engine goes with the Neural Engine.
         #expect(LaunchOptions.options(.inference, for: Self.moe).map(\.flag).filter { $0.hasSuffix("-ane") } == [])
         #expect(LaunchOptions.options(.inference, for: .unknown).map(\.flag).filter { $0.hasSuffix("-ane") }
