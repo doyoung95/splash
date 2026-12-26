@@ -35,6 +35,8 @@ inline constexpr double kExpertFloorShare = 0.85;
 // About the most bytes an elastic chunk takes by default, unless the size
 // needs larger ones to fit the expert kernels' table (MOE_EXPERT_MAX_CHUNKS).
 inline constexpr uint64_t kExpertElasticChunkBytes = 1ULL << 30;
+// About a borrowed chunk's (ExpertStoreOptions::loanBytes).
+inline constexpr uint64_t kExpertLoanChunkBytes = 88ULL << 20;
 
 // A slot's bytes of each plane of a size's experts: gate's, up's and down's
 // plane0, plane1 and meta, each plane in a region of its own in a chunk.
@@ -55,6 +57,9 @@ struct ExpertChunkLayout final {
   uint32_t chunkSlots = 0;
   uint32_t chunks = 0;
   uint32_t floorChunks = 1;
+  // The floor's chunks one buffer holds after the first
+  // (borrowingExpertChunkLayout).
+  uint32_t bufferChunks = 1;
 
   // The first slot of chunk `chunk` (at most `chunks`), which is the slots
   // of the chunks before it: `slots` past the last.
@@ -133,6 +138,28 @@ struct ExpertSlotGroup final {
 }
 
 } // namespace detail
+
+// The layout of a streamed size that borrows (ExpertStoreOptions::loanBytes):
+// a floor of `floor` slots and `loans` chunks of about `chunkBytes` after it,
+// which lie in memory another owner lends. Every chunk after the first has
+// the same slots, so the floor counts in chunks of them too, but its buffers
+// stay about `bufferBytes`: each holds bufferChunks of its chunks as slices,
+// since a command pays for the buffers it makes resident, not for the
+// chunks. Throws std::invalid_argument past MOE_EXPERT_MAX_CHUNKS.
+[[nodiscard]] inline ExpertChunkLayout borrowingExpertChunkLayout(const ExpertSlotPlanes &planes, uint32_t floor,
+                                                                  uint32_t loans, uint64_t chunkBytes,
+                                                                  uint64_t bufferBytes) {
+  const detail::ExpertSlotGroup group = detail::expertSlotGroup(planes);
+  const uint64_t chunkSlots = std::max<uint64_t>(chunkBytes / group.bytes, 1) * group.slots;
+  const uint64_t slices = std::max<uint64_t>(bufferBytes / group.bytes * group.slots / chunkSlots, 1);
+  if (!floor) throw std::invalid_argument("invalid streamed expert size");
+  const uint64_t after = (floor - 1) / (slices * chunkSlots);
+  const uint64_t floorChunks = 1 + after * slices, slots = floor + loans * chunkSlots;
+  if (floorChunks + loans > MOE_EXPERT_MAX_CHUNKS) throw detail::tooManyExpertChunks(static_cast<uint32_t>(slots));
+  return {static_cast<uint32_t>(slots), static_cast<uint32_t>(floor - after * slices * chunkSlots),
+          static_cast<uint32_t>(chunkSlots), static_cast<uint32_t>(floorChunks + loans),
+          static_cast<uint32_t>(floorChunks), static_cast<uint32_t>(slices)};
+}
 
 // The chunks of a streamed size of `slots` slots, each of `planes`' bytes, in
 // buffers of at most `largest` bytes. The floor is `floor` slots, or

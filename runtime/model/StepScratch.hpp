@@ -21,14 +21,17 @@ namespace splash::model {
 class StepScratch final : public WeightMemory {
 public:
   // `buffers` whole, and `write`, which their owners ran on them at
-  // construction and which runs again once they come back.
-  StepScratch(metal::MetalBackend &backend, std::vector<metal::MetalBuffer> buffers, std::function<void()> write)
-      : backend_(backend), buffers_(std::move(buffers)), write_(std::move(write)) {}
+  // construction and which runs again once they come back; `reclaim` takes
+  // back what of them their owners lent, before they go.
+  StepScratch(metal::MetalBackend &backend, std::vector<metal::MetalBuffer> buffers, std::function<void()> write,
+              std::function<void()> reclaim = [] {})
+      : backend_(backend), buffers_(std::move(buffers)), write_(std::move(write)), reclaim_(std::move(reclaim)) {}
 
   [[nodiscard]] bool released() const noexcept override { return released_; }
 
   void release() override {
     if (released_) return;
+    reclaim_();
     for (const metal::MetalBuffer &buffer : buffers_) backend_.releaseMemory(buffer);
     released_ = true;
   }
@@ -46,6 +49,7 @@ private:
   metal::MetalBackend &backend_;
   std::vector<metal::MetalBuffer> buffers_;
   std::function<void()> write_;
+  std::function<void()> reclaim_;
   bool released_ = false;
 };
 

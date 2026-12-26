@@ -100,6 +100,11 @@ StreamedParts StreamedParts::loaded(const LoadedModel &model, bool kv) noexcept 
 
 namespace {
 
+bool lendsPrefill() {
+  const char *set = std::getenv("SPLASH_LEND_PREFILL");
+  return set && (std::string_view(set) == "1" || std::string_view(set) == "layout");
+}
+
 // The target of `descriptor` in `root`, its images loaded into `images` as
 // `options` says.
 TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, const std::filesystem::path &root,
@@ -115,7 +120,11 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .expertKeep = options.expertKeep,
                                    .readers = options.readers,
                                    .floorChunkBytes = apple7or8 ? kExpertElasticChunkBytes : 0,
-                                   .fileCache = options.expertFileCache};
+                                   .fileCache = options.expertFileCache,
+                                   // SPLASH_LEND_PREFILL=1: the store borrows
+                                   // the prefill scratch between prompts
+                                   // (Runtime::reclaimPrefill).
+                                   .loanBytes = lendsPrefill() ? 900ULL << 20 : 0};
   TargetWeights target = std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";

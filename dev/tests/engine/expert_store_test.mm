@@ -1501,6 +1501,121 @@ int streamedElastic(MetalBackend &backend, const MoeShape &shape, const std::fil
   return failures;
 }
 
+// A store that borrows (ExpertStoreOptions::loanBytes) over a floor whose
+// buffers hold several chunks each. Over three turns its lender writes the
+// memory, the store holds experts there between lend() and reclaim() alone,
+// and every load gives the resident experts' bits; it writes nothing beside
+// its chunks, no table names them once they are returned, a command in flight
+// refuses the return, and neither the bytes Metal allocates nor those the
+// store counts change. An idle release while lent ends the loan.
+int streamedLoans(MetalBackend &backend, const MoeShape &shape, const std::filesystem::path &directory) {
+  std::mt19937 rng(677);
+  const Model m = makeModel(backend, shape, Q5K, true, rng);
+  ExpertFile file(m, directory / "loans.bin");
+  const uint64_t floorSlots = shape.experts + shape.experts / 4;
+  ExpertStoreOptions options = storeOptions(arenaBytes(m, floorSlots) + kSpareBytes, file.blocks, shape);
+  options.floorBytes = options.memoryBytes;
+  options.loanChunkBytes = arenaBytes(m, shape.experts / 8);
+  options.loanBytes = 4 * options.loanChunkBytes;
+  options.floorChunkBytes = arenaBytes(m, shape.experts / 2);
+  int failures = 0;
+  const auto fail = [&](const std::string &what) {
+    printf("  loan chunks %s FAIL\n", what.c_str());
+    ++failures;
+  };
+  ExpertStore store(backend, file.blocks, shape, options);
+  std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
+  for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
+  const uint32_t floorChunks = streamed[0].chunks.liveChunks();
+  // The lender's memory, of which it keeps the first and last page: two
+  // regions, which hold every loan chunk.
+  constexpr uint64_t page = 16384;
+  const uint64_t each = arenaBytes(m, streamed[0].chunks.chunkSlots()), half = 2 * each;
+  const MetalBuffer scratch = zeros(backend, 2 * half + 3 * page, "lender");
+  auto *bytes = static_cast<uint8_t *>(scratch.contents());
+  // What a prompt's steps leave there.
+  const auto prompt = [&](uint8_t value) { std::memset(bytes, value, scratch.sizeBytes()); };
+  const std::array regions{backend.view(scratch, page, half), backend.view(scratch, half + 2 * page, half)};
+  if (store.borrow(regions) != 4 * each) fail("take other bytes than four chunks");
+  const uint64_t allocated = backend.memoryStats().allocatedBytes, live = store.stats().liveBytes;
+  const uint64_t floorHeld = store.stats().slots;
+  std::vector<StepPlan> plans;
+  for (uint32_t lanes = 1; lanes <= 4; ++lanes) plans.push_back(decodeStep(backend, shape, lanes));
+  for (const uint32_t rows : {9u, kRaggedChunkRows}) plans.push_back(prefillStep(backend, shape, rows));
+  Buffers b;
+  const auto run = [&](const std::string &when) {
+    for (const StepPlan &plan : plans)
+      for (uint32_t block = 0; block < 2; ++block) {
+        freshRows(backend, b, shape, rng);
+        const std::vector<uint16_t> want = runWeights(backend, m.weights, b, plan);
+        if (runWeights(backend, streamed[block], b, plan) != want ||
+            !slotsHoldTheirExperts(m, streamed[block], b, plan.plan))
+          fail(when + ": output or slots differ from the resident experts'");
+      }
+  };
+  // No table names a slot past the floor.
+  const auto returned = [&](const std::string &when) {
+    for (const BlockMoeWeights &weights : streamed) {
+      const auto *table = static_cast<const uint32_t *>(weights.slotTable.contents());
+      for (uint32_t expert = 0; expert < shape.experts; ++expert)
+        if (table[expert] != MOE_SLOT_ABSENT && table[expert] >= floorHeld) fail(when + ": a table names a lent slot");
+    }
+    if (store.lent() || streamed[0].chunks.liveChunks() != floorChunks || store.stats().slots != floorHeld)
+      fail(when + ": the loan chunks are live");
+  };
+  if (store.reclaim() || store.mayReclaim()) fail("not lent yet are reclaimed");
+  for (uint8_t turn = 1; turn <= 3; ++turn) {
+    const std::string when = "of turn " + std::to_string(turn);
+    prompt(turn);
+    run(when + ", before they are lent");
+    if (std::ranges::any_of(std::span(bytes, scratch.sizeBytes()), [&](uint8_t byte) { return byte != turn; }))
+      fail(when + ": the store wrote memory it was not lent");
+    store.lend();
+    store.lend();
+    if (!store.lent() || store.stats().slots != floorHeld + 4 * uint64_t{streamed[0].chunks.chunkSlots()})
+      fail(when + ": the store does not hold them");
+    if (store.releaseAboveFloor() || store.releaseToFloor() || store.stats().growUnitBytes || store.stats().releaseUnitBytes)
+      fail(when + ": the ledger may take or give them");
+    run(when + ", while lent");
+    if (std::ranges::all_of(std::span(bytes + page, half), [&](uint8_t byte) { return byte == turn; }))
+      fail(when + ": no expert was read into them");
+    const auto kept = [&](uint64_t offset) {
+      return std::ranges::all_of(std::span(bytes + offset, page), [&](uint8_t byte) { return byte == turn; });
+    };
+    if (!kept(0) || !kept(page + half) || !kept(2 * page + 2 * half)) fail(when + ": the store wrote past its regions");
+    // A command in flight refuses the reclaim, which then changes nothing.
+    CommandGraph graph;
+    allocate(backend, b, plans.back().plan);
+    verifyLanes(backend, b, plans.back());
+    splash::test::addMoeStep(graph, b.moe, streamed[0], plans.back().plan);
+    auto ticket = backend.submitCommandAsync(graph.command());
+    if (store.mayReclaim()) fail(when + ": are reclaimable under a command");
+    splash::test::rejects([&] { store.reclaim(); }, "command is in flight", "a reclaim under a command");
+    static_cast<void>(ticket.wait());
+    // That command's last host step reads ahead, into the staging alone.
+    if (!store.mayReclaim() || !store.reclaim()) fail(when + ": do not come back");
+    returned(when);
+    if (backend.memoryStats().allocatedBytes != allocated || store.stats().liveBytes != live)
+      fail(when + ": change the bytes allocated or counted");
+  }
+  prompt(0xff);
+  run("once returned");
+  // An idle release while lent gives the floor back, and a restore holds it.
+  store.lend();
+  run("lent before a release");
+  store.release();
+  if (store.lent() || store.reclaim()) fail("are lent by a released store");
+  prompt(0xee);
+  require(store.restore(splash::test::admitAll), "a borrowing store was not restored");
+  returned("after a restore");
+  if (backend.memoryStats().allocatedBytes != allocated) fail("change what a restore allocates");
+  run("after a restore");
+  store.lend();
+  run("lent after a restore");
+  if (!failures) printf("  loan chunks: lent, returned and overwritten over three turns, released and restored\n");
+  return failures;
+}
+
 // The store as an elastic pool (model::ExpertStorePool). The pool's state
 // is the store's statistics: its live bytes, its floor and cap, the next
 // chunk a shrink gives back and a regrow takes; release(1) gives the chunk
@@ -2414,6 +2529,7 @@ int main(int argc, const char *argv[]) {
                     streamedChunks(backend, shape, directory.path()) +
                     streamedElastic(backend, shape, directory.path()) +
                     streamedPool(backend, shape, directory.path()) +
+                    streamedLoans(backend, shape, directory.path()) +
                     streamedElasticSizes(backend, shape, directory.path()) +
                     streamedMlxLayouts(backend, shape, directory.path()) +
                     streamedFusedExperts(backend, shape, directory.path()) +

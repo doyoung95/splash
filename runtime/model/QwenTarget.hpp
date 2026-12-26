@@ -541,6 +541,9 @@ public:
   // (StepScratch).
   [[nodiscard]] virtual std::vector<metal::MetalBuffer> scratchBuffers() const;
   virtual void writeScratchConstants();
+  // The scratch buffer of prompts alone, which no decode step touches and
+  // holds nothing between prompts but constants; empty without one.
+  [[nodiscard]] virtual metal::MetalBuffer prefillScratchBuffer() const { return {}; }
 
   [[nodiscard]] const ops::Projection &
   vocabularyProjection() const noexcept;

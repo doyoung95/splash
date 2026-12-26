@@ -478,7 +478,8 @@ bool Engine::tick(double now) {
                         .waiting = waitingStarts,
                         .landing = landing,
                         .now = now};
-    const std::optional<BatchPlan> plan = scheduler_.next(in);
+    std::optional<BatchPlan> plan = scheduler_.next(in);
+    if (plan) plan->promptsUnderWay = passCommand_.active() || scheduler_.promptsUnderWay();
     if (!plan) {
       if (const std::optional<double> until = scheduler_.waitsUntil(in))
         unitWait_ = UnitWait{waitEnd.wait ? waitEnd.wait->since : now, *until};

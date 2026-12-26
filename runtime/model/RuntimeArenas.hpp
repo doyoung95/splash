@@ -688,6 +688,16 @@ public:
       return {};
     return backend.view(base_, target.carriedBytes + slot * bytes, bytes);
   }
+  // What no decode step touches, less the two loans of `loanBytes`
+  // borrowTarget may make: from past them to the RoPE tables, which decode
+  // reads. A prompt's steps write all of it first, but the constants
+  // (writeConstants).
+  [[nodiscard]] metal::MetalBuffer betweenPrompts(metal::MetalBackend &backend, uint64_t loanBytes) const {
+    const uint64_t begin = layout_.target.carriedBytes + 2 * loanBytes;
+    const uint64_t end = std::min(layout_.offsets[static_cast<uint32_t>(PrefillTensor::TargetInverseFrequencies)],
+                                  layout_.offsets[static_cast<uint32_t>(PrefillTensor::DraftInverseFrequencies)]);
+    return begin < end ? backend.view(base_, begin, end - begin) : metal::MetalBuffer{};
+  }
   [[nodiscard]] uint32_t chunks() const noexcept { return chunks_; }
   // A group's scratch cell (PrefillTensor::GroupCell), whose views are empty
   // when cells have no bytes; null without groups. Its layers share one

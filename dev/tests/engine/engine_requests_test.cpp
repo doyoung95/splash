@@ -702,6 +702,7 @@ void testColdPublishesReplayStateAndRebuildsALostOne() {
   require(executor.prefillRows == 65 && executor.reservations == 1 &&
               engine.snapshot().replayStatePublications == 1,
           "cold request did not retain its latest Page32 replay state");
+  require(executor.lendingDecodes > 0, "a decoder alone never took the prefill memory");
   require(events.starts.size() == 1 && events.starts[0] == 0,
           "cold request reported a cache hit");
 

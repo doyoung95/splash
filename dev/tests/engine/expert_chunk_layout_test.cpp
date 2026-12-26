@@ -29,6 +29,7 @@
 #include <utility>
 
 using splash::model::alignWeightOffset;
+using splash::model::borrowingExpertChunkLayout;
 using splash::model::ExpertChunkLayout;
 using splash::model::ExpertSlotPlanes;
 using splash::model::kExpertElasticChunkBytes;
@@ -389,6 +390,29 @@ void floorChunkCap() {
   }
 }
 
+// A borrowing size's floor keeps every slot asked for, its chunks past the
+// first and its loans one size of whole regions, its buffers under their cap.
+void borrowedChunks() {
+  for (const auto &[planes, name] : kLayouts)
+    for (const uint32_t floor : {257u, 1000u, 2101u})
+      for (const uint32_t loans : {0u, 1u, 8u}) {
+        const std::string what = std::string(name) + ", a floor of " + std::to_string(floor);
+        const uint64_t chunk = chunkBytes(planes, 72), buffer = chunkBytes(planes, 800);
+        const ExpertChunkLayout layout = borrowingExpertChunkLayout(planes, floor, loans, chunk, buffer);
+        require(layout.first(layout.floorChunks) == floor, what + ": the floor's chunks do not end at it");
+        require(layout.slots == floor + uint64_t{loans} * layout.chunkSlots &&
+                    layout.chunks == layout.floorChunks + loans,
+                what + ": the loans' slots do not follow the floor's");
+        require(layout.chunkSlots % alignedSlotsOf(planes) == 0, what + ": a slice does not start on a region");
+        require((layout.floorChunks - 1) % layout.bufferChunks == 0 && layout.floorSlots &&
+                    layout.floorSlots <= layout.bufferChunks * layout.chunkSlots &&
+                    chunkBytes(planes, layout.bufferChunks * layout.chunkSlots) <= buffer,
+                what + ": a floor buffer is not whole chunks under its cap");
+      }
+  rejects([] { static_cast<void>(borrowingExpertChunkLayout(kWhole, 4000, 8, chunkBytes(kWhole, 72), chunkBytes(kWhole, 800))); },
+          "expert slots takes more than", "a borrowing size past the chunk limit is taken");
+}
+
 void oneBlockSizes() {
   for (const auto &[planes, name] : kLayouts)
     for (const uint32_t slots : {3u, 259u, 512u}) {
@@ -416,6 +440,7 @@ int main() {
     tooManyChunks();
     floorChunkCap();
     oneBlockSizes();
+    borrowedChunks();
   } catch (const std::exception &error) {
     std::cerr << "expert_chunk_layout_test: FAIL: " << error.what() << '\n';
     return 1;

@@ -201,6 +201,9 @@ public:
   // gives the memory of the others back, and more once it took theirs again.
   // Throws std::invalid_argument for another count.
   void keep(uint32_t chunks);
+  // Chunk `chunk`, past the live ones, lies in `views` from now on, each as
+  // large as the view it replaces.
+  void place(uint32_t chunk, std::span<const metal::MetalBuffer> views);
   // Whether `of` checked them, at their floor and chunk slots, for `slots`
   // slots of routed segments of gate's, up's and down's formats and sizes.
   [[nodiscard]] bool checkedFor(uint32_t slots, const QuantizedSegment &gate, const QuantizedSegment &up,

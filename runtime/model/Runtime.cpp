@@ -865,7 +865,17 @@ struct Runtime::Impl {
       prefillArena->writeConstants(geometry);
       decodeArena->writeConstants();
       targetModel->writeScratchConstants();
-    });
+    }, [this] { reclaimPrefill(); });
+    // XXX step 1 only: the layout without its loans.
+    const char *lends = std::getenv("SPLASH_LEND_PREFILL");
+    if (ExpertStore *store = model.expertStore(); store && lends && *lends == '1') {
+      std::vector<MetalBuffer> idle;
+      for (const MetalBuffer &buffer :
+           {targetModel->prefillScratchBuffer(), prefillArena->betweenPrompts(backend, alignUp(states.layout().cachedBytes()))})
+        if (buffer) idle.push_back(buffer);
+      if (const uint64_t bytes = store->borrow(idle))
+        logLine("The expert store borrows ", bytes >> 20, " MiB of the prefill scratch between prompts.");
+    }
     constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
     for (uint32_t lane = 0; lane < geometry.target.lanes; ++lane) {
       const MetalBuffer tables = decodeArena->get(lane, DecodeTensor::PageTable);
@@ -2170,6 +2180,15 @@ struct Runtime::Impl {
             draftPositions[sequence.captureBegin + capture.compactDestinationRow + row - capture.absoluteBegin] = row;
     }
     return chunks;
+  }
+
+  // Takes back the prefill scratch the expert store borrowed, with its
+  // constants, before anything writes there.
+  void reclaimPrefill() {
+    ExpertStore *store = model.expertStore();
+    if (!store || !store->reclaim()) return;
+    prefillArena->writeConstants(geometry);
+    targetModel->writeScratchConstants();
   }
 
   // Computes a restored lane's draft rings from its context window.
@@ -4127,6 +4146,7 @@ Runtime::submit(const BatchPlan &plan, std::span<const ModelBatchItem> items,
   case WorkKind::Prefill:
     return prefillAsync(plan, items, std::move(completion));
   case WorkKind::Decode:
+    if (ExpertStore *store = impl_->model.expertStore(); store && !plan.promptsUnderWay) store->lend();
     return decodeAsync(plan, items, std::move(completion));
   }
   throw std::logic_error("unknown model work kind");
@@ -4138,6 +4158,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
                       std::function<void()> completion) {
   impl_->requireCommand(plan, items);
   validatePlan(plan, items, WorkKind::Prefill);
+  impl_->reclaimPrefill();
   impl_->replyDraft.reset();
   if (plan.decodeStage != DecodeStage::Regular) {
     throw std::invalid_argument("Qwen prefill cannot resume a mask plan");
@@ -4840,6 +4861,9 @@ void Runtime::end(uint64_t requestId) {
     impl_->releaseLane(found->second);
   impl_->requests.erase(found);
   impl_->releaseLeftStaging();
+  // The next prompt then waits for no expert to move.
+  if (ExpertStore *store = impl_->model.expertStore(); store && impl_->requests.empty() && store->mayReclaim())
+    impl_->reclaimPrefill();
 }
 
 namespace {

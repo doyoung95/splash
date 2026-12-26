@@ -774,6 +774,20 @@ void ExpertChunks::keep(uint32_t chunks) {
   live_->count.store(chunks, std::memory_order_release);
 }
 
+void ExpertChunks::place(uint32_t chunk, std::span<const metal::MetalBuffer> views) {
+  if (chunk < liveChunks() || chunk >= chunks() || views.size() != MOE_EXPERT_CHUNK_ADDRESSES)
+    throw std::invalid_argument("MoE expert chunk " + std::to_string(chunk) + " cannot be placed");
+  const size_t first = size_t{chunk} * MOE_EXPERT_CHUNK_ADDRESSES;
+  for (size_t plane = 0; plane < views.size(); ++plane)
+    if (views[plane].sizeBytes() != (*live_->planes[chunk])[first + plane].sizeBytes())
+      throw std::invalid_argument("MoE expert chunk " + std::to_string(chunk) + " is placed in views of other sizes");
+  for (size_t live = chunk; live < live_->planes.size(); ++live) {
+    std::vector<metal::MetalBuffer> planes = *live_->planes[live];
+    std::ranges::copy(views, planes.begin() + static_cast<std::ptrdiff_t>(first));
+    live_->planes[live] = std::make_shared<const std::vector<metal::MetalBuffer>>(std::move(planes));
+  }
+}
+
 ExpertChunks residentExpertChunks(const BlockMoeWeights &weights) {
   std::vector<metal::MetalBuffer> planes;
   planes.reserve(MOE_EXPERT_CHUNK_ADDRESSES);

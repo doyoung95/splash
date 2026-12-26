@@ -310,8 +310,12 @@ struct ExpertStore::Impl {
     // planes (bind), the chunks' buffers, and their regions as the expert
     // kernels reach them, checked for those segments, which its blocks share.
     std::array<ops::QuantizedSegment, 3> routed;
+    // A borrowing size's floor buffers hold several chunks each, and its loan
+    // chunks none of these (borrowingExpertChunkLayout).
     std::vector<metal::MetalBuffer> buffers;
     ops::ExpertChunks chunks;
+    // Its loan chunks that found memory (ExpertStore::borrow).
+    uint32_t loans = 0;
     // The repack of its staged rows into slots.
     MoeExpertLoadParams load{};
     uint32_t loadGroups = 0;
@@ -323,6 +327,29 @@ struct ExpertStore::Impl {
     [[nodiscard]] uint32_t aboveFloor() const noexcept { return aboveFloor(chunks.liveChunks()); }
     [[nodiscard]] uint32_t aboveFloor(uint32_t live) const noexcept {
       return chunkLayout.first(live) - chunkLayout.first(chunkLayout.floorChunks);
+    }
+    // The bytes the regions of `held` slots take.
+    [[nodiscard]] uint64_t bytesOf(uint64_t held) const {
+      uint64_t bytes = 0;
+      for (const ProjectionLayout &projection : layout)
+        for (const uint64_t plane : projection.planes) bytes += alignWeightOffset(held * plane);
+      return bytes;
+    }
+    // Appends the views of `count` slots from `first` on of the regions of
+    // `held` slots at `offset` of `buffer`, in the expert kernels' order
+    // (ops::ExpertChunks): plane1's is meta's for a format without one.
+    void addViews(metal::MetalBackend &backend, const metal::MetalBuffer &buffer, uint64_t offset, uint64_t held,
+                  uint64_t first, uint64_t count, std::vector<metal::MetalBuffer> &views) const {
+      for (const ProjectionLayout &projection : layout) {
+        std::array<metal::MetalBuffer, 3> planes;
+        for (size_t plane = 0; plane < 3; ++plane) {
+          const uint64_t bytes = projection.planes[plane];
+          if (bytes) planes[plane] = backend.view(buffer, offset + first * bytes, count * bytes);
+          offset += alignWeightOffset(held * bytes);
+        }
+        if (!planes[1]) planes[1] = planes[2];
+        views.insert(views.end(), planes.begin(), planes.end());
+      }
     }
   };
   struct Block final {
@@ -450,12 +477,15 @@ struct ExpertStore::Impl {
   // nothing the store knows of, but a failed command ends the engine before
   // any shrink (ExpertStore.hpp): these guards are a defence.
   [[nodiscard]] bool mayShrink() const {
-    return !released && failure.empty() && pending.empty() && !backend.commandInFlight();
+    return !released && !lent && failure.empty() && pending.empty() && !backend.commandInFlight();
   }
   [[nodiscard]] uint32_t growingSize() const noexcept;
   // Gives size `index`'s live chunks from `live` on back (releaseAboveFloor,
   // releaseToFloor); returns their bytes.
   uint64_t shrink(uint32_t index, uint32_t live);
+  // Leaves size `index` its first `live` chunks, whose slots take the experts
+  // its recycler keeps of the rest. Returns the experts moved and evicted.
+  std::pair<uint32_t, uint32_t> compact(uint32_t index, uint32_t live);
   // Takes size `index`'s next chunk back under `admit`, its slots free.
   [[nodiscard]] metal::AllocationResult grow(uint32_t index, const metal::AllocationAdmission &admit);
   // The expert in slot `from` of `size` moves to its free slot `to`: its
@@ -569,6 +599,8 @@ struct ExpertStore::Impl {
   mutable std::mutex statsMutex;
   ExpertStoreStats published;
   bool released = false;
+  // Whether the loan chunks are live (ExpertStore::lend).
+  std::atomic<bool> lent = false;
   // Per LoadUse, the round trips of the loads' host steps, which their
   // commands' completions add from Metal's thread; and (2) those of the
   // decode loads' rounds that read no expert, which are among the decode's.
@@ -1068,7 +1100,7 @@ uint32_t ExpertStore::Impl::growingSize() const noexcept {
   uint32_t chosen = kNoSlot;
   for (uint32_t index = 0; index < sizes.size(); ++index) {
     const Size &size = sizes[index];
-    if (size.chunks.liveChunks() == size.chunks.chunks()) continue;
+    if (size.chunks.liveChunks() >= size.buffers.size()) continue;
     if (chosen == kNoSlot ||
         uint64_t{size.aboveFloor()} * sizes[chosen].slots < uint64_t{sizes[chosen].aboveFloor()} * size.slots)
       chosen = index;
@@ -1088,6 +1120,25 @@ uint64_t ExpertStore::Impl::shrink(uint32_t index, uint32_t live) {
   const AwakeClock::time_point started = AwakeClock::now();
   Size &size = sizes[index];
   const uint32_t chunks = size.chunks.liveChunks();
+  const auto [moved, evicted] = compact(index, live);
+  uint64_t bytes = 0;
+  for (uint32_t chunk = chunks; chunk-- > live;) {
+    backend.releaseMemory(size.buffers[chunk]);
+    bytes += size.buffers[chunk].sizeBytes();
+  }
+  counters.shrinks += chunks - live;
+  countLive();
+  const double took = millisecondsSince(started);
+  publish();
+  logLine("Expert store gave back ", chunks - live == 1 ? "a chunk" : std::to_string(chunks - live) + " chunks",
+          " of ", bytes >> 20, " MiB while memory is short, in ", std::fixed, std::setprecision(1), took,
+          " ms: ", moved, " experts moved below ", chunks - live == 1 ? "it" : "them", " and ", evicted,
+          " evicted; ", counters.chunks, " of ", counters.capChunks, " chunks hold ", counters.slots, " slots.");
+  return bytes;
+}
+
+std::pair<uint32_t, uint32_t> ExpertStore::Impl::compact(uint32_t index, uint32_t live) {
+  Size &size = sizes[index];
   const uint32_t boundary = size.chunkLayout.first(live);
   uint32_t evicted = 0, moved = 0;
   size.recycling.compact(
@@ -1103,20 +1154,7 @@ uint64_t ExpertStore::Impl::shrink(uint32_t index, uint32_t live) {
   requireBelow(index, boundary);
   forgetRepack();
   size.chunks.keep(live);
-  uint64_t bytes = 0;
-  for (uint32_t chunk = chunks; chunk-- > live;) {
-    backend.releaseMemory(size.buffers[chunk]);
-    bytes += size.buffers[chunk].sizeBytes();
-  }
-  counters.shrinks += chunks - live;
-  countLive();
-  const double took = millisecondsSince(started);
-  publish();
-  logLine("Expert store gave back ", chunks - live == 1 ? "a chunk" : std::to_string(chunks - live) + " chunks",
-          " of ", bytes >> 20, " MiB while memory is short, in ", std::fixed, std::setprecision(1), took,
-          " ms: ", moved, " experts moved below ", chunks - live == 1 ? "it" : "them", " and ", evicted,
-          " evicted; ", counters.chunks, " of ", counters.capChunks, " chunks hold ", counters.slots, " slots.");
-  return bytes;
+  return {moved, evicted};
 }
 
 metal::AllocationResult ExpertStore::Impl::grow(uint32_t index, const metal::AllocationAdmission &admit) {
@@ -1192,7 +1230,8 @@ void ExpertStore::Impl::countLive() {
   for (const Size &size : sizes) {
     const uint32_t live = size.chunks.liveChunks();
     counters.chunks += live;
-    for (uint32_t chunk = 0; chunk < live; ++chunk) counters.arenaBytes += size.buffers[chunk].sizeBytes();
+    for (uint32_t chunk = 0; chunk < std::min<size_t>(live, size.buffers.size()); ++chunk)
+      counters.arenaBytes += size.buffers[chunk].sizeBytes();
     counters.slots += size.chunkLayout.first(live);
   }
   counters.liveBytes = fixedBytes + counters.arenaBytes;
@@ -1201,7 +1240,7 @@ void ExpertStore::Impl::countLive() {
 // Leaves a copy of the counters and the failure for stats(), with what the
 // next shrink and growth take.
 void ExpertStore::Impl::publish() {
-  const bool resizes = !released && failure.empty();
+  const bool resizes = !released && !lent && failure.empty();
   const uint32_t shrinking = resizes ? shrinkingSize() : kNoSlot, growing = resizes ? growingSize() : kNoSlot;
   counters.releaseUnitBytes =
       shrinking == kNoSlot ? 0 : sizes[shrinking].buffers[sizes[shrinking].chunks.liveChunks() - 1].sizeBytes();
@@ -1381,10 +1420,22 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   };
   const double capShare = shareOf(options.memoryBytes);
   const double floorShare = options.floorBytes ? shareOf(options.floorBytes) : 0.0;
+  if (options.loanBytes && options.floorBytes != options.memoryBytes)
+    throw std::invalid_argument("an expert store that borrows needs one size, its floor (--expert-memory SIZE)");
+  uint64_t streamedBlocks = 0;
+  for (const Impl::Size &size : impl.sizes) streamedBlocks += size.streams ? size.blocks : 0;
   for (uint32_t index = 0; index < impl.sizes.size(); ++index) {
     Impl::Size &size = impl.sizes[index];
     size.slots = static_cast<uint32_t>(slotsAt(index, capShare));
     const uint32_t floorSlots = options.floorBytes ? static_cast<uint32_t>(slotsAt(index, floorShare)) : 0;
+    const ExpertSlotPlanes slotPlanes{size.layout[0].planes, size.layout[1].planes, size.layout[2].planes};
+    if (options.loanBytes && size.streams) {
+      // Each size borrows its blocks' share of the chunks.
+      const uint64_t loans = (options.loanBytes / options.loanChunkBytes * size.blocks + streamedBlocks / 2) / streamedBlocks;
+      size.chunkLayout = borrowingExpertChunkLayout(slotPlanes, size.slots, static_cast<uint32_t>(loans),
+                                                    options.loanChunkBytes, std::min(largest, options.floorChunkBytes ? options.floorChunkBytes : largest));
+      size.slots = size.chunkLayout.slots;
+    }
     for (size_t z = 0; z < 3; ++z) {
       const ProjectionLayout &projection = size.layout[z];
       size.load.projections[z] = {projection.format,
@@ -1406,40 +1457,34 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
         size.routed[z] = ops::QuantizedSegment::planes(projection.format, rows, columns, {}, {}, {});
     }
     size.loadGroups = ops::MoE::expertLoadGroups(size.load);
-    // Each chunk's regions over its own slots, in the expert kernels' order
-    // (ops::ExpertChunks): plane1's is meta's for a format without one. The
-    // floor's chunks take their memory now, the elastic chunks as
+    // Each chunk's regions over its own slots (Size::addViews). The floor's
+    // chunks take their memory now, the elastic chunks as
     // growTowardCap takes them.
-    const ExpertSlotPlanes slotPlanes{size.layout[0].planes, size.layout[1].planes, size.layout[2].planes};
     if (size.streams)
       impl.counters.slotBytes.push_back(detail::expertSlotGroup(slotPlanes).bytes /
                                         detail::expertSlotGroup(slotPlanes).slots);
-    size.chunkLayout = size.streams ? streamedExpertChunkLayout(slotPlanes, size.slots, floorSlots, shape.experts,
+    if (!size.chunkLayout.chunks)
+      size.chunkLayout = size.streams ? streamedExpertChunkLayout(slotPlanes, size.slots, floorSlots, shape.experts,
                                                                 largest, options.elasticChunkBytes, options.floorShare,
                                                                 options.floorChunkBytes)
                                     : wholeExpertChunkLayout(slotPlanes, size.slots, largest);
     const ExpertChunkLayout &chunks = size.chunkLayout;
     std::vector<metal::MetalBuffer> planes;
-    for (uint32_t chunk = 0; chunk < chunks.chunks; ++chunk) {
-      const uint64_t held = chunks.held(chunk);
-      std::array<std::array<uint64_t, 3>, 3> regions{};
-      uint64_t bytes = 0;
-      for (size_t z = 0; z < 3; ++z)
-        for (size_t plane = 0; plane < 3; ++plane) {
-          regions[z][plane] = bytes;
-          bytes += alignWeightOffset(held * size.layout[z].planes[plane]);
-        }
+    uint32_t slices = 1;
+    for (uint32_t chunk = 0; chunk < chunks.chunks; chunk += slices) {
+      const bool loan = options.loanBytes && size.streams && chunk >= chunks.floorChunks;
+      slices = chunk && !loan ? chunks.bufferChunks : 1;
+      const uint64_t held = slices == 1 ? chunks.held(chunk) : uint64_t{slices} * chunks.chunkSlots;
+      const uint64_t bytes = size.bytesOf(held);
       const std::string label = "experts/arena-" + std::to_string(index) + "-" + std::to_string(chunk);
-      const metal::MetalBuffer &buffer = size.buffers.emplace_back(
-          chunk < chunks.floorChunks ? backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label)
-                                     : backend.reserveBuffer(bytes, metal::BufferStorage::Shared, label));
-      for (size_t z = 0; z < 3; ++z) {
-        const std::array<uint64_t, 3> &regionBytes = size.layout[z].planes;
-        const metal::MetalBuffer meta = backend.view(buffer, regions[z][2], held * regionBytes[2]);
-        planes.push_back(backend.view(buffer, regions[z][0], held * regionBytes[0]));
-        planes.push_back(regionBytes[1] ? backend.view(buffer, regions[z][1], held * regionBytes[1]) : meta);
-        planes.push_back(meta);
-      }
+      const metal::MetalBuffer buffer = chunk < chunks.floorChunks
+                                            ? backend.allocateBuffer(bytes, metal::BufferStorage::Shared, label)
+                                            : backend.reserveBuffer(bytes, metal::BufferStorage::Shared, label);
+      for (uint32_t slice = 0; slice < slices; ++slice)
+        size.addViews(backend, buffer, 0, held, uint64_t{slice} * chunks.chunkSlots, chunks.held(chunk + slice), planes);
+      // A loan chunk has no memory of its own, only the views borrow() replaces.
+      if (loan) continue;
+      size.buffers.push_back(buffer);
       impl.counters.capBytes += bytes;
       if (chunk < chunks.floorChunks) impl.counters.floorBytes += bytes;
     }
@@ -1663,7 +1708,9 @@ void ExpertStore::release() {
               MOE_SLOT_ABSENT);
   // The chunks past the live ones were given back already.
   for (Impl::Size &size : impl.sizes) {
-    for (uint32_t chunk = 0; chunk < size.chunks.liveChunks(); ++chunk) impl.backend.releaseMemory(size.buffers[chunk]);
+    for (uint32_t chunk = 0; chunk < std::min<size_t>(size.chunks.liveChunks(), size.buffers.size()); ++chunk)
+      impl.backend.releaseMemory(size.buffers[chunk]);
+    if (impl.lent) size.chunks.keep(size.chunkLayout.floorChunks);
     std::ranges::fill(size.ownerBlock, kNoSlot);
     std::ranges::fill(size.ownerExpert, kNoSlot);
     size.recycling.reset();
@@ -1671,6 +1718,7 @@ void ExpertStore::release() {
   impl.backend.releaseMemory(impl.staging);
   impl.forgetRepack();
   impl.counters.resident = 0;
+  impl.lent = false;
   impl.released = true;
   impl.countLive();
   impl.publish();
@@ -1683,7 +1731,8 @@ bool ExpertStore::restore(const metal::AllocationAdmission &admit) {
   // The floor chunks and the staging come back in one part, or none of them.
   std::vector<metal::MetalBuffer> floor{impl.staging};
   for (const Impl::Size &size : impl.sizes)
-    for (uint32_t chunk = 0; chunk < size.chunkLayout.floorChunks; ++chunk) floor.push_back(size.buffers[chunk]);
+    for (uint32_t chunk = 0; chunk < std::min<size_t>(size.chunkLayout.floorChunks, size.buffers.size()); ++chunk)
+      floor.push_back(size.buffers[chunk]);
   impl.backend.restoreMemory(floor, admit, "the expert chunks");
   // The elastic chunks stay released: growTowardCap() takes them back, their
   // slots free, as memory allows.
@@ -1735,6 +1784,80 @@ metal::AllocationResult ExpertStore::growTowardCap(const metal::AllocationAdmiss
           " MiB, its slots empty; ", impl.counters.chunks, " of ", impl.counters.capChunks, " chunks hold ",
           impl.counters.slots, " slots.");
   return {};
+}
+
+uint64_t ExpertStore::borrow(std::span<const metal::MetalBuffer> regions) {
+  std::lock_guard lock(impl_->mutex);
+  Impl &impl = *impl_;
+  if (impl.lent || impl.backend.commandInFlight()) throw std::logic_error("the expert store cannot borrow now");
+  std::vector<uint64_t> used(regions.size());
+  uint64_t taken = 0;
+  // The largest chunks first: what they leave of a region fits a smaller one.
+  std::vector<std::pair<uint64_t, Impl::Size *>> order;
+  for (Impl::Size &size : impl.sizes)
+    if (size.chunkLayout.chunks > size.chunkLayout.floorChunks && size.streams)
+      order.emplace_back(size.bytesOf(size.chunkLayout.chunkSlots), &size);
+  std::ranges::sort(order, std::greater{}, &std::pair<uint64_t, Impl::Size *>::first);
+  for (const auto &[bytes, size] : order)
+    for (size->loans = 0; size->loans < size->chunkLayout.chunks - size->chunkLayout.floorChunks; ++size->loans) {
+      size_t region = 0;
+      while (region < regions.size() && regions[region].sizeBytes() - used[region] < bytes) ++region;
+      if (region == regions.size()) break;
+      std::vector<metal::MetalBuffer> views;
+      size->addViews(impl.backend, regions[region], used[region], size->chunkLayout.chunkSlots, 0,
+                     size->chunkLayout.chunkSlots, views);
+      size->chunks.place(size->chunkLayout.floorChunks + size->loans, views);
+      used[region] += bytes;
+      taken += bytes;
+    }
+  return taken;
+}
+
+void ExpertStore::lend() {
+  std::lock_guard lock(impl_->mutex);
+  Impl &impl = *impl_;
+  if (!impl.mayShrink()) return;
+  for (Impl::Size &size : impl.sizes) {
+    if (!size.loans) continue;
+    const uint32_t live = size.chunkLayout.floorChunks + size.loans;
+    size.recycling.resize(size.chunkLayout.first(live));
+    size.chunks.keep(live);
+    impl.lent = true;
+  }
+  if (!impl.lent) return;
+  impl.countLive();
+  impl.publish();
+}
+
+bool ExpertStore::reclaim() {
+  std::lock_guard lock(impl_->mutex);
+  Impl &impl = *impl_;
+  if (!impl.lent) return false;
+  if (!impl.failure.empty()) throw std::runtime_error("expert store failed earlier: " + impl.failure);
+  if (!impl.pending.empty() || impl.backend.commandInFlight())
+    throw std::logic_error("borrowed expert memory is reclaimed while a command is in flight");
+  const AwakeClock::time_point started = AwakeClock::now();
+  uint32_t moved = 0, evicted = 0;
+  for (uint32_t index = 0; index < impl.sizes.size(); ++index)
+    if (impl.sizes[index].loans) {
+      const auto [kept, gone] = impl.compact(index, impl.sizes[index].chunkLayout.floorChunks);
+      moved += kept;
+      evicted += gone;
+    }
+  impl.lent = false;
+  impl.countLive();
+  impl.publish();
+  logLine("Expert store returned its borrowed chunks in ", std::fixed, std::setprecision(1), millisecondsSince(started),
+          " ms: ", moved, " experts moved and ", evicted, " evicted.");
+  return true;
+}
+
+bool ExpertStore::lent() const noexcept { return impl_->lent; }
+
+bool ExpertStore::mayReclaim() const {
+  std::lock_guard lock(impl_->mutex);
+  const Impl &impl = *impl_;
+  return impl.lent && impl.failure.empty() && impl.pending.empty() && !impl.backend.commandInFlight();
 }
 
 uint64_t ExpertStore::fixedBytes(const StreamedBlocks &blocks, ops::MoeShape shape) {

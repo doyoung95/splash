@@ -31,6 +31,7 @@ public:
   [[nodiscard]] QwenTargetScratchBytes allocatedScratchBytes() const noexcept override;
   [[nodiscard]] std::vector<metal::MetalBuffer> scratchBuffers() const override;
   void writeScratchConstants() override;
+  [[nodiscard]] metal::MetalBuffer prefillScratchBuffer() const override { return steps_.buffers().front(); }
   [[nodiscard]] std::vector<metal::MetalBuffer> addPrefill(metal::CommandGraph &graph,
                                                            std::span<const QwenTargetPrefillChunk> chunks,
                                                            const kv::PageStorage &kv, SpilledKvReads &spilled,
