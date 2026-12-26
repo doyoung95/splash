@@ -1537,7 +1537,6 @@ int streamedLoans(MetalBackend &backend, const MoeShape &shape, const std::files
   const auto prompt = [&](uint8_t value) { std::memset(bytes, value, scratch.sizeBytes()); };
   const std::array regions{backend.view(scratch, page, half), backend.view(scratch, half + 2 * page, half)};
   if (store.borrow(regions) != 4 * each) fail("take other bytes than four chunks");
-  const uint64_t allocated = backend.memoryStats().allocatedBytes, live = store.stats().liveBytes;
   const uint64_t floorHeld = store.stats().slots;
   std::vector<StepPlan> plans;
   for (uint32_t lanes = 1; lanes <= 4; ++lanes) plans.push_back(decodeStep(backend, shape, lanes));
@@ -1564,6 +1563,9 @@ int streamedLoans(MetalBackend &backend, const MoeShape &shape, const std::files
       fail(when + ": the loan chunks are live");
   };
   if (store.reclaim() || store.mayReclaim()) fail("not lent yet are reclaimed");
+  // The steps' own buffers are allocated once every plan ran.
+  run("before the first turn");
+  const uint64_t allocated = backend.memoryStats().allocatedBytes, live = store.stats().liveBytes;
   for (uint8_t turn = 1; turn <= 3; ++turn) {
     const std::string when = "of turn " + std::to_string(turn);
     prompt(turn);
