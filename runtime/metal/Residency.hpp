@@ -102,7 +102,8 @@ struct ResidencyBusy final {
 // down must not start any. The backend's set is used only on the heartbeat's
 // serial queue.
 //
-// The set is never attached to the command queue or a command buffer: Metal
+// Unless SPLASH_QUEUE_RESIDENCY=1 (an experiment, off by default), the set is
+// never attached to the command queue or a command buffer: Metal
 // makes an attached set resident before every command buffer starts, so each
 // one would wait for all of its memory first, which slowed decode several
 // fold near the GPU's working set limit. A command makes resident only what
@@ -179,6 +180,10 @@ public:
       [set_ commit];
     });
   }
+
+  // Attaches the set to `queue`, whose buffers then hold it resident
+  // (SPLASH_QUEUE_RESIDENCY).
+  void attach(id<MTLCommandQueue> queue) { [queue addResidencySet:set_]; }
 
   // Marks a command's submission: the keep-alive restarts (use()).
   void command() { use(); }
