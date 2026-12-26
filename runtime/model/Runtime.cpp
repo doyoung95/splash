@@ -866,9 +866,7 @@ struct Runtime::Impl {
       decodeArena->writeConstants();
       targetModel->writeScratchConstants();
     }, [this] { reclaimPrefill(); });
-    // XXX step 1 only: the layout without its loans.
-    const char *lends = std::getenv("SPLASH_LEND_PREFILL");
-    if (ExpertStore *store = model.expertStore(); store && lends && *lends == '1') {
+    if (ExpertStore *store = model.expertStore()) {
       std::vector<MetalBuffer> idle;
       for (const MetalBuffer &buffer :
            {targetModel->prefillScratchBuffer(), prefillArena->betweenPrompts(backend, alignUp(states.layout().cachedBytes()))})
