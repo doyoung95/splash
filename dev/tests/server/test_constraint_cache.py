@@ -1,4 +1,5 @@
 import dataclasses
+import gc
 import json
 import threading
 import unittest
@@ -6,7 +7,21 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from types import SimpleNamespace
 from unittest import mock
 
-from dev.tests.server_fixtures import READY, grammar_tokenizers
+from llguidance import LLMatcher, LLTokenizer
+from llguidance.hf import from_tokenizer
+from llguidance.numpy import allocate_token_bitmask, fill_next_token_bitmask
+from tokenizers import (
+    AddedToken,
+    Regex,
+    Tokenizer,
+    decoders,
+    models,
+    normalizers,
+    pre_tokenizers,
+)
+from transformers import PreTrainedTokenizerFast
+
+from dev.tests.server_fixtures import READY, byte_alphabet, grammar_tokenizers
 from server import constraints
 from server import server as api
 from server.chat_format import QWEN
@@ -371,3 +386,126 @@ class ConstraintCacheTests(unittest.TestCase):
         # A failing grammar is not cached; a cached one is not checked again.
         self.assertEqual(compiled, [(([9], "too wide"),)] * 2 + [()])
         self.assertEqual(list(factory.cache), ["narrow"])
+
+
+def byte_level_tokenizer():
+    """A tokenizer of Qwen's kind: byte-level BPE after a split, NFC, and
+    added tokens that are special, in angle brackets, or plain text."""
+    letters = byte_alphabet()
+    vocabulary = {letter: byte for byte, letter in letters.items()}
+    merges = [("p", "a"), ("t", "h"), ("pa", "th"), (letters[ord(" ")], "a")]
+    for left, right in merges:
+        vocabulary[left + right] = len(vocabulary)
+    backend = Tokenizer(models.BPE(vocabulary, merges))
+    backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(r" ?\w+|\s|[^\w\s]+"), "isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    backend.add_special_tokens(["<eos>", "[stop]"])
+    backend.add_tokens(
+        [AddedToken(text, special=False) for text in ("<tool>", "word", "한 글")]
+    )
+    return PreTrainedTokenizerFast(tokenizer_object=backend)
+
+
+class SharedTokenizerTests(unittest.TestCase):
+    SCHEMA = json.dumps(
+        {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "한": {"enum": ["path a", "word 한 글"]},
+            },
+            "required": ["path", "한"],
+            "additionalProperties": False,
+        }
+    )
+    TEXT = '{"path": "a path é", "한": "word 한 글"}'
+
+    def options(self, tokenizer):
+        return {
+            # Past the tokenizer's own, as a model's rows are.
+            "n_vocab": len(tokenizer) + 7,
+            "eos_token": [tokenizer.convert_tokens_to_ids("<eos>")],
+            "slices": LLTokenizer.json_slices(),
+        }
+
+    def walk(self, tokenizer, table):
+        """Every mask and forced token along TEXT."""
+        matcher = LLMatcher(table, LLMatcher.grammar_from_json_schema(self.SCHEMA))
+        self.assertFalse(matcher.is_error(), matcher.get_error())
+        mask = allocate_token_bitmask(1, table.vocab_size)
+        steps = []
+        for token in tokenizer.encode(self.TEXT, add_special_tokens=False):
+            fill_next_token_bitmask(matcher, mask, 0)
+            steps.append((mask.tobytes(), tuple(matcher.compute_ff_tokens())))
+            self.assertTrue(matcher.consume_token(token), matcher.get_error())
+        return steps
+
+    def test_shared_table_equals_llguidances_own(self):
+        tokenizer = byte_level_tokenizer()
+        options = self.options(tokenizer)
+        own = from_tokenizer(tokenizer, **options)
+        with mock.patch("llguidance.hf.from_tokenizer") as second:
+            shared = constraints.guidance_tokenizer(tokenizer, **options)
+        second.assert_not_called()
+
+        def tokens(table):
+            return [
+                (table.decode_bytes([token]), table.is_special_token(token))
+                for token in range(table.vocab_size)
+            ]
+
+        self.assertEqual(tokens(shared), tokens(own))
+        self.assertEqual(shared.eos_tokens, own.eos_tokens)
+        self.assertEqual(shared.is_canonical, own.is_canonical)
+        for text in (self.TEXT, "a<eos> word [stop]", "e\u0301 😀"):
+            self.assertEqual(shared.tokenize_str(text), own.tokenize_str(text))
+        steps = self.walk(tokenizer, own)
+        self.assertTrue(any(forced for _, forced in steps))
+        self.assertEqual(self.walk(tokenizer, shared), steps)
+
+    def test_shared_table_serves_threads_and_outlives_its_tokenizer(self):
+        """Grammars of several requests force tokens through the backend
+        prompts encode with at the same time, and a table still being used
+        keeps it once the server's tokenizer is gone."""
+        tokenizer = byte_level_tokenizer()
+        table = constraints.guidance_tokenizer(tokenizer, **self.options(tokenizer))
+        steps = self.walk(tokenizer, table)
+        ids = tokenizer.encode(self.TEXT, add_special_tokens=False)
+
+        def request(index):
+            if index % 2:
+                return self.walk(tokenizer, table) == steps
+            return tokenizer.encode(self.TEXT, add_special_tokens=False) == ids
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            self.assertTrue(all(pool.map(request, range(200), timeout=60)))
+        text_ids = table.tokenize_str(self.TEXT)
+        tokenizer = None
+        gc.collect()
+        self.assertEqual(table.tokenize_str(self.TEXT), text_ids)
+
+    def test_other_tokenizers_get_a_table_of_their_own(self):
+        for change in (
+            lambda backend: setattr(
+                backend,
+                "decoder",
+                decoders.Sequence([decoders.ByteLevel(), decoders.Fuse()]),
+            ),
+            lambda backend: setattr(backend, "normalizer", normalizers.Lowercase()),
+            lambda backend: backend.enable_truncation(4),
+            lambda backend: backend.enable_padding(),
+            lambda backend: setattr(backend, "encode_special_tokens", True),
+        ):
+            tokenizer = byte_level_tokenizer()
+            options = self.options(tokenizer)
+            change(tokenizer.backend_tokenizer)
+            with mock.patch("llguidance.hf.from_tokenizer") as own:
+                table = constraints.guidance_tokenizer(tokenizer, **options)
+            own.assert_called_once_with(tokenizer, **options)
+            self.assertIs(table, own.return_value)

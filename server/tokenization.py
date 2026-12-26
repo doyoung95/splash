@@ -99,14 +99,14 @@ def added_tokens(tokenizer):
         ):
             raise ValueError(f"tokenizer adds a token that cannot be quoted: {text!r}")
         tokens[text] = token_id
-    if tokens and not _encodes_segments_alone(backend):
+    if tokens and not encodes_segments_alone(backend):
         raise ValueError(
             "tokenizer must encode the text between two added tokens on its own"
         )
     return tokens
 
 
-def _encodes_segments_alone(backend):
+def encodes_segments_alone(backend):
     """Whether the text between two literal added tokens encodes as it does
     alone: byte-level BPE after regex splits, Qwen's one or Flint's three,
     each of which reads a segment on its own, and no normalizer or NFC.

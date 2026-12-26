@@ -5,20 +5,92 @@ from concurrent.futures import Future, wait
 
 from llguidance import LLMatcher, LLTokenizer
 from llguidance.numpy import allocate_token_bitmask, fill_next_token_bitmask
+from tokenizers import decoders
 
 from .errors import APIError, ConstraintError
 from .lru import LRUCache
 from .protocol import NO_PARENT
-from .tokenization import added_tokens
+from .tokenization import added_tokens, encodes_segments_alone
 
 
-def guidance_tokenizer(tokenizer, **options):
-    """llguidance's table of a fast tokenizer (llguidance.hf.from_tokenizer).
-    Imported when a table is built: llguidance.hf imports transformers, which
-    the server imports only once its engine has started (server.main)."""
+class _SharedTokenizer:
+    """The server's own tokenizer as llguidance reads one written in Python
+    (llguidance.TokenizerWrapper's attributes): the bytes of each token, which
+    its table copies as it is built, and a call that encodes text, which its
+    forced tokens take. The call reads the backend alone and changes nothing,
+    from any thread, and the table keeps the backend alive."""
+
+    is_tokenizer_wrapper = True
+    bos_token_id = None
+
+    def __init__(self, backend, n_vocab, eos_token):
+        self.backend = backend
+        self.eos_token_id = eos_token
+        self.tokens, self.special_token_ids = _token_bytes(backend, n_vocab)
+
+    def __call__(self, text):
+        return self.backend.encode(text, add_special_tokens=False).ids
+
+
+def _token_bytes(backend, n_vocab):
+    """Each token's bytes and the tokens no text spells, as llguidance reads
+    them from a byte-level tokenizer.json (ByteTokenizer::from_tokenizer in
+    its toktrie_hf_tokenizers): an added token that is special or stands in
+    angle brackets is matched by its number alone, and so is a number past
+    the tokenizer's own."""
+    # GPT-2's alphabet: a printable Latin-1 byte is its own character, and the
+    # others take those from U+0100 on, in order.
+    others = [*range(0x21), *range(0x7F, 0xA1), 0xAD]
+    alphabet = {chr(byte): byte for byte in range(256) if byte not in others}
+    alphabet.update({chr(256 + i): byte for i, byte in enumerate(others)})
+    added = backend.get_added_tokens_decoder()
+    own = backend.get_vocab_size()
+    tokens, special = [], []
+    for token in range(n_vocab):
+        text = backend.id_to_token(token) if token < own else f"<[{token}]>"
+        extra = added.get(token)
+        if token >= own or (
+            extra is not None
+            and (extra.special or (text.startswith("<") and text.endswith(">")))
+        ):
+            special.append(token)
+            tokens.append(text.encode())
+        elif text is None:
+            tokens.append(b"")
+        elif all(char in alphabet for char in text):
+            tokens.append(bytes(alphabet[char] for char in text))
+        else:
+            tokens.append(text.encode() if extra is not None else b"")
+    return tokens, special
+
+
+def guidance_tokenizer(tokenizer, *, n_vocab, eos_token, slices):
+    """llguidance's table of a fast tokenizer. llguidance.hf.from_tokenizer
+    builds it a second tokenizer from the first one's JSON, 50 MiB for
+    Qwen's; a byte-level tokenizer, whose text encodes the same through the
+    server's own, lends it that instead."""
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if (
+        backend is not None
+        and backend.truncation is None
+        and backend.padding is None
+        and not backend.encode_special_tokens
+        and n_vocab >= backend.get_vocab_size()
+        and encodes_segments_alone(backend)
+        and isinstance(backend.decoder, decoders.ByteLevel)
+    ):
+        shared = _SharedTokenizer(backend, n_vocab, eos_token[0])
+        table = LLTokenizer(shared, eos_token=eos_token, slices=slices)
+        # The table holds its own copy of them, and `shared` as long as it lives.
+        del shared.tokens, shared.special_token_ids
+        return table
+    # Imported when a table is built: llguidance.hf imports transformers,
+    # which the server imports only once its engine has started (server.main).
     from llguidance.hf import from_tokenizer
 
-    return from_tokenizer(tokenizer, **options)
+    return from_tokenizer(
+        tokenizer, n_vocab=n_vocab, eos_token=eos_token, slices=slices
+    )
 
 
 class TokenConstraint:
