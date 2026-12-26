@@ -163,8 +163,9 @@ def _rest_pattern(rests):
 # prompt keeps at most one cut inside a message per this many characters.
 # Keeping the BPE encoder's working set small also bounds the large, freed
 # allocations a long-lived server leaves resident between prompts.
+# Known limit: a run with no such end, 4.5 MB of =, still encodes in one call, 300 MB.
 _SEGMENT_CHARS = 32 * 1024
-_SEGMENT_END = re.compile(r"\w(?= )|\n(?=\w)")
+_SEGMENT_END = re.compile(r"\w(?= )|\n(?=[^\s/])")
 # The encoder holds about 270 bytes a token until its call returns, so a run
 # without a _SEGMENT_END longer than this (minified code, base64) is counted a
 # slice at a time first, and texts of more in all never share one batch.
@@ -200,7 +201,8 @@ def _segmentable(backend, added):
 def _segments(backend, text, context, begin=0):
     # Neither NFC nor a split spans these boundaries. In all three
     # profiles a space after a word can belong to the next piece, so keep
-    # it on the right. A newline before a word can end the preceding piece.
+    # it on the right. A newline ends its piece before anything but more space
+    # or the / that Inkling 2's pattern takes after one.
     while True:
         cut = _SEGMENT_END.search(text, begin + _SEGMENT_CHARS)
         end = cut.end() if cut else len(text)

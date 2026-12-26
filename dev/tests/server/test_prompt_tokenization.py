@@ -31,7 +31,7 @@ from install.gguf import FLINT_PATTERNS, INKLING2_PATTERN, QWEN35_PATTERN
 from server import serve_options
 from server.chat_format import QWEN
 from server.dialects import scoring
-from server.tokenization import PromptTokenizer, tokenizable, unquoted
+from server.tokenization import PromptTokenizer, _segments, tokenizable, unquoted
 
 QWEN38_TEMPLATE = (
     Path(__file__).resolve().parents[1] / "fixtures/chat_templates/qwen38.jinja"
@@ -102,6 +102,30 @@ class PromptTokenizationTests(unittest.TestCase):
                         cache.tokens(quoted),
                         cache._plain.encode(text, add_special_tokens=False).ids,
                     )
+
+    def test_ruled_lines_encode_a_segment_at_a_time(self):
+        # 4.5 MB of lines without a word encoded in one call, which held 240 MB.
+        backend = self.tokenizer.backend_tokenizer
+        for patterns in ((QWEN35_PATTERN,), (INKLING2_PATTERN,), FLINT_PATTERNS):
+            backend.pre_tokenizer = pre_tokenizers.Sequence(
+                [pre_tokenizers.Split(Regex(p), "isolated") for p in patterns]
+                + [pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)]
+            )
+            for text, longest in (
+                (("=" * 80 + "\n") * 40, 2 * 81),
+                ("|--|\r\n\u0301=\n'\n's\n" * 60, 100),
+                # Inkling 2's pattern reads on through a / after a newline.
+                ("=\n/=\n//\n" * 40, 400),
+            ):
+                with mock.patch("server.tokenization._SEGMENT_CHARS", 81):
+                    pieces = list(_segments(backend, text, NATIVE_CONTEXT))
+                ends = [0, *(end for end, _ in pieces)]
+                self.assertLessEqual(max(map(int.__sub__, ends[1:], ends)), longest)
+                self.assertNotIn("/", {text[end] for end in ends[1:-1]})
+                self.assertEqual(
+                    [token for _, ids in pieces for token in ids],
+                    backend.encode(text, add_special_tokens=False).ids,
+                )
 
     def test_long_message_edits_reuse_only_complete_bpe_pieces(self):
         self.tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Sequence(
