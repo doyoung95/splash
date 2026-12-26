@@ -1,6 +1,7 @@
 #include "ModelDescriptor.hpp"
 #include "GgufImage.hpp"
 #include "GgufTarget.hpp"
+#include "LoraAdapter.hpp"
 #include "SafetensorsImage.hpp"
 #include "SafetensorsTarget.hpp"
 #include "VisionLoader.hpp"
@@ -1832,10 +1833,12 @@ ModelDescriptor inspectModelRoot(const std::filesystem::path &root) {
       result.lora = loraAdapterLayout(root / "lora");
     }
     // A GGUF's head alone loads in another order of rows, and an adapter's
-    // update of it would not follow. SPLASH_DRAFT_COMMON_VOCABULARY=0 (a
+    // update of it would not follow: one that updates the head keeps the
+    // tokens' order. SPLASH_DRAFT_COMMON_VOCABULARY=0 (a
     // measurement switch) keeps the tokens' order.
     if (auto *layout = std::get_if<Qwen4ExpLayout>(&result.target);
-        layout && *layout == kQwen4_35BLayout && result.targetSource == TargetSource::Gguf && !result.lora) {
+        layout && *layout == kQwen4_35BLayout && result.targetSource == TargetSource::Gguf &&
+        !(result.lora && loraUpdatesHead(root / "lora"))) {
       const char *set = std::getenv("SPLASH_DRAFT_COMMON_VOCABULARY");
       layout->commonDraftVocabulary = !set || std::string_view(set) != "0";
     }

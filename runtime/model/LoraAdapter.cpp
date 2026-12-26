@@ -519,6 +519,15 @@ LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, cons
   return shapes;
 }
 
+bool loraUpdatesHead(const std::filesystem::path &directory) {
+  const SafetensorsCheckpoint checkpoint(directory);
+  const auto names = checkpoint.names("");
+  return std::any_of(names.begin(), names.end(), [](std::string_view name) {
+    if (name.starts_with(kPeftPrefix)) name.remove_prefix(kPeftPrefix.size());
+    return name.starts_with("lm_head.");
+  });
+}
+
 uint64_t loraAdapterBytes(const std::filesystem::path &directory, const LoraAdapterLayout &layout,
                           const LoraTargetShapes &shapes) {
   const SafetensorsCheckpoint checkpoint(directory);

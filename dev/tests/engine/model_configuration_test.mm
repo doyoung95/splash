@@ -176,8 +176,10 @@ constexpr std::string_view kLargeMoeGgufConfig =
     R"("head_dim":256,"num_experts":256,"num_hidden_layers":48,"vocab_size":248320}})";
 
 // The descriptor inspection makes of model's assembly, with the LoRA adapter
-// of `adapter`, its adapter_config.json, where one is given.
-model::ModelDescriptor inspect(const SourceModel &model, std::string_view adapter = {}) {
+// of `adapter`, its adapter_config.json, where one is given, and of `module`'s
+// two tensors, where one is named.
+model::ModelDescriptor inspect(const SourceModel &model, std::string_view adapter = {},
+                               const std::string &module = {}) {
   const test::TemporaryDirectory root("splash-source-model");
   std::filesystem::create_directory(root.path() / "draft");
   test::writeFile(root.path() / "model.json", model.record);
@@ -186,6 +188,10 @@ model::ModelDescriptor inspect(const SourceModel &model, std::string_view adapte
   if (!adapter.empty()) {
     std::filesystem::create_directory(root.path() / "lora");
     test::writeFile(root.path() / "lora" / "adapter_config.json", adapter);
+    if (!module.empty())
+      test::writeSyntheticShard(
+          root.path() / "lora" / "adapter_model.safetensors",
+          {{module + ".lora_A.weight", "BF16", {8, 32}}, {module + ".lora_B.weight", "BF16", {32, 8}}});
   }
   return model::inspectModelRoot(root.path());
 }
@@ -323,6 +329,17 @@ void testFamilies(const std::filesystem::path &fixtures) {
                 descriptor.targetKvLayout.indexDimension == layout->indexerHeadDimension &&
                 descriptor.capabilities.sparseKv == test::sparseKvShape() && descriptor.valid(),
             std::string("Qwen4-35B-A3B's ") + file + " made another descriptor");
+    // An adapter keeps that order unless it updates the head, by PEFT's
+    // prefixed name or the bare one.
+    for (const auto &[module, common] :
+         {std::pair{"base_model.model.model.layers.3.self_attn.q_proj", expected.commonDraftVocabulary},
+          std::pair{"base_model.model.lm_head", false}, std::pair{"lm_head", false}}) {
+      const model::ModelDescriptor adapted =
+          inspect(qwen4, R"({"peft_type":"LORA","r":8,"lora_alpha":16,"target_modules":["q_proj"]})", module);
+      require(adapted.lora && std::get<model::Qwen4ExpLayout>(adapted.target).commonDraftVocabulary == common,
+              std::string("Qwen4-35B-A3B's ") + file + " with an adapter of " + module +
+                  " has the wrong common draft vocabulary");
+    }
   }
   require(std::get<model::Qwen4ExpLayout>(flashDescriptor.target) == model::Qwen4ExpLayout{},
           "Qwen3.8-Flash-Next's config made another family's layout");

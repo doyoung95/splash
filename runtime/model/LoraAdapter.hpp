@@ -110,6 +110,9 @@ template <class Layout> [[nodiscard]] LoraTargetShapes loraTargetShapes(const La
 [[nodiscard]] LoraTargetShapes loraTargetShapes(std::span<const LoraLayerTargets> layers, const ops::Projection &head,
                                                 bool sharedExpert, LoraGdnHeads gdnHeads);
 
+// Whether the adapter in `directory` holds a tensor of the lm_head, read from its names alone.
+[[nodiscard]] bool loraUpdatesHead(const std::filesystem::path &directory);
+
 // The bytes attachLoraAdapter allocates for the adapter in `directory`. Read
 // before the target's weights load (ModelSizing), it refuses there the
 // adapter whose tensors and shapes do not each map to a module of `shapes`
