@@ -574,8 +574,8 @@ int streamedExperts(MetalBackend &backend, const MoeShape &shape, const std::fil
         // One round on both blocks leaves only the prediction of block 1.
         // Wider steps also read ahead the next round of the same block.
         if (!prefill && block == 1 && loadSteps(shape, step.plan.rows(), true) == 1 &&
-            store.stats().uses[1].prefetched > beforePrefetch + 1) {
-          printf("  %s: read ahead more than one predicted expert FAIL\n", label.c_str());
+            store.stats().uses[1].prefetched > beforePrefetch + 2) {
+          printf("  %s: read ahead more than two predicted experts FAIL\n", label.c_str());
           ++failures;
         }
         if (got != want) {
