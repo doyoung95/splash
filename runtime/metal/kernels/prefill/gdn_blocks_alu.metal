@@ -80,11 +80,17 @@ inline void gdn_solve_blocks_alu(device const bfloat *q, device const bfloat *k,
 SPLASH_GDN_HEAD_LAYOUTS(GDN_SOLVE_ENTRY)
 #undef GDN_SOLVE_ENTRY
 
-// The keys, then the queries, of a block of a key head.
+// The keys, then the queries, of a block of a key head, in the order a scan's lane reads them: 16 bytes a lane and
+// step of eight columns, holding column 8 step + fm of tokens 8n + fn and the next, n < 2 of the keys, then of the
+// queries. Eight loads of 2 bytes a step cost the scan more than one of 16.
 constexpr constant uint kGdnStageThreads = 32 * SPLASH_GDN_BLOCK_SCAN_ALU_SIMDGROUPS;
 using GdnBlockStage = bfloat[2 * kGdnBlockRows * 128];
 
-// A threadgroup's threads load the block from `first` on, 8 values at a time.
+// The lane that holds M[fm][fn], fn even (the inverse of sgmatrix::lane_map).
+inline uint gdn_lane_of(uint fm, uint fn) { return (fm & 4) << 2 | (fn & 4) << 1 | (fm & 3) << 1 | (fn & 2) >> 1; }
+
+// A threadgroup's threads load the block from `first` on, 8 values of a row at a time, and store each where the scan
+// reads it.
 template <uint KeyHeads>
 inline void gdn_load_block(device const bfloat *q, device const bfloat *k, threadgroup GdnBlockStage &stage, uint first,
                            uint tokens, uint key_head, uint thread_index) {
@@ -93,8 +99,15 @@ inline void gdn_load_block(device const bfloat *q, device const bfloat *k, threa
 #pragma clang loop unroll(full)
   for (uint at = 8 * thread_index; at < 2 * Half; at += 8 * kGdnStageThreads) {
     const ulong row = gdn_block_token(first, at % Half / HeadDim, tokens) * KeyHeads + key_head;
-    *reinterpret_cast<threadgroup uint4 *>(stage + at) =
-        *reinterpret_cast<device const uint4 *>((at < Half ? k : q) + row * HeadDim + at % HeadDim);
+    device const ushort4 *from = reinterpret_cast<device const ushort4 *>((at < Half ? k : q) + row * HeadDim +
+                                                                         at % HeadDim);
+    const ushort4 low = from[0], high = from[1];
+    threadgroup ushort *to = reinterpret_cast<threadgroup ushort *>(stage);
+    // Token r, columns from c on: fn = r % 8 & ~1, i = r % 2, n = r / 8 (the queries' rows follow the keys').
+    const uint r = at / HeadDim, c = at % HeadDim;
+#pragma clang loop unroll(full)
+    for (uint fm = 0; fm < 8; ++fm)
+      to[32 * 8 * (c / 8) + 8 * gdn_lane_of(fm, r & 6) + 2 * (r / 8) + (r & 1)] = fm < 4 ? low[fm] : high[fm - 4];
   }
 }
 
@@ -129,19 +142,18 @@ inline void gdn_scan_blocks_alu(device const bfloat *q, device const bfloat *k, 
   for (uint first = 0; first < tokens; first += kGdnBlockRows, solutions += ValueHeads, current ^= 1) {
     if (first + kGdnBlockRows < tokens)
       gdn_load_block<KeyHeads>(q, k, stages[current ^ 1], first + kGdnBlockRows, tokens, key_head, thread_index);
-    threadgroup const bfloat *keys = stages[current], *queries = keys + kGdnBlockRows * HeadDim;
+    threadgroup const uint4 *block = reinterpret_cast<threadgroup const uint4 *>(stages[current]);
     // [M | O] = S [K Q]': sums[n] tokens 8 (n % 2) on of M (n < 2) or O.
     float2 sums[4] = {};
-    threadgroup const bfloat *rows[4][2];
+    // The next step's load begins before this step's products.
+    uint4 ahead = block[lane];
 #pragma clang loop unroll(full)
-    for (uint n = 0; n < 4; ++n)
+    for (uint step = 0; step < Steps; ++step) {
+      const uint4 pairs = ahead;
+      if (step + 1 < Steps) ahead = block[32 * step + 32 + lane];
 #pragma clang loop unroll(full)
-      for (uint i = 0; i < 2; ++i) rows[n][i] = (n < 2 ? keys : queries) + (8 * (n % 2) + at.fn + i) * HeadDim + at.fm;
-#pragma clang loop unroll(full)
-    for (uint step = 0; step < Steps; ++step)
-#pragma clang loop unroll(full)
-      for (uint n = 0; n < 4; ++n)
-        sgmatrix::mma_acc<float>(sums[n], state[step], float2(float(rows[n][0][8 * step]), float(rows[n][1][8 * step])));
+      for (uint n = 0; n < 4; ++n) sgmatrix::mma_acc<float>(sums[n], state[step], float2(as_type<bfloat2>(pairs[n])));
+    }
     // R = V - A M, then U = R C' and O1 = A O + R Y', whose blocks above the
     // diagonal are zeros.
     float2 residual[2], updates[2] = {}, outputs[2];
@@ -175,12 +187,18 @@ inline void gdn_scan_blocks_alu(device const bfloat *q, device const bfloat *k, 
     const GdnBlockDecay block_decay = gdn_block_decay(*solutions, carry);
     const float decayed = block_decay.decay;
     carry = block_decay.carry;
-    threadgroup const bfloat *low = keys + at.fm * HeadDim + at.fn, *high = low + 8 * HeadDim;
+    // Tokens fm and 8 + fm of the keys, columns fn and fn + 1: in the scan's order, those of two lanes two apart.
+    const uint left_lane = gdn_lane_of(at.fn, at.fm & 6), odd = at.fm & 1;
 #pragma clang loop unroll(full)
     for (uint step = 0; step < Steps; ++step) {
+      const auto tokens = [&](uint of) {
+        const bfloat4 pairs = *reinterpret_cast<threadgroup const bfloat4 *>(block + 32 * step + of);
+        return float2(odd ? pairs.yw : pairs.xz);
+      };
+      const float2 left = tokens(left_lane), right = tokens(left_lane + 2);
       float2 sum = 0.0f;
-      sgmatrix::mma_acc<float>(sum, updates[0], float2(float(low[8 * step]), float(low[8 * step + 1])));
-      sgmatrix::mma_acc<float>(sum, updates[1], float2(float(high[8 * step]), float(high[8 * step + 1])));
+      sgmatrix::mma_acc<float>(sum, updates[0], float2(left.x, right.x));
+      sgmatrix::mma_acc<float>(sum, updates[1], float2(left.y, right.y));
       state[step] = fma(state[step], decayed, sum);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
