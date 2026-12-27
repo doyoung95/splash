@@ -2308,10 +2308,11 @@ class RuntimeTests(unittest.TestCase):
         killed = "the engine was killed by SIGKILL, likely because memory ran out"
         for start, end, message in (
             (ready, "os.kill(os.getpid(), signal.SIGKILL)", killed),
+            # Not SIGSEGV: macOS would report Python as having crashed.
             (
                 ready,
-                "os.kill(os.getpid(), signal.SIGSEGV)",
-                "the engine crashed with SIGSEGV",
+                "os.kill(os.getpid(), signal.SIGTERM)",
+                "the engine crashed with SIGTERM",
             ),
             (ready, "os._exit(3)", "the engine exited with status 3"),
             ("", "os.kill(os.getpid(), signal.SIGKILL)", killed),
