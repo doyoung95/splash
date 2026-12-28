@@ -24,8 +24,11 @@
 #include <array>
 #include <cstdint>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace splash::model {
 
@@ -159,6 +162,58 @@ struct ExpertSlotGroup final {
   return {static_cast<uint32_t>(slots), static_cast<uint32_t>(floor - after * slices * chunkSlots),
           static_cast<uint32_t>(chunkSlots), static_cast<uint32_t>(floorChunks + loans),
           static_cast<uint32_t>(floorChunks), static_cast<uint32_t>(slices)};
+}
+
+// A streamed size that would borrow: a slot's planes, its floor's slots and
+// its blocks.
+struct BorrowingExpertSize final {
+  ExpertSlotPlanes planes{};
+  uint32_t floor = 0;
+  uint32_t blocks = 0;
+};
+
+// The layouts of a store's streamed sizes as they borrow, each its blocks'
+// share of `loanBytes`; or none, and why they cannot.
+struct ExpertLoanLayouts final {
+  std::vector<ExpertChunkLayout> sizes;
+  std::string refusal;
+};
+
+[[nodiscard]] inline ExpertLoanLayouts expertLoanLayouts(std::span<const BorrowingExpertSize> sizes, bool oneSize,
+                                                         uint64_t loanBytes, uint64_t chunkBytes,
+                                                         uint64_t bufferBytes) {
+  if (!oneSize) return {{}, "an expert store that borrows needs one size, its floor (--expert-memory SIZE)"};
+  uint64_t blocks = 0;
+  for (const BorrowingExpertSize &size : sizes) blocks += size.blocks;
+  ExpertLoanLayouts result;
+  try {
+    for (const BorrowingExpertSize &size : sizes)
+      result.sizes.push_back(borrowingExpertChunkLayout(
+          size.planes, size.floor, static_cast<uint32_t>((loanBytes / chunkBytes * size.blocks + blocks / 2) / blocks),
+          chunkBytes, bufferBytes));
+  } catch (const std::invalid_argument &error) {
+    return {{}, error.what()};
+  }
+  return result;
+}
+
+// SPLASH_LEND_PREFILL: whether the expert store borrows the prefill scratch
+// between prompts. Unset, where it can; 1, or the engine does not start; any
+// other value, never.
+enum class PrefillLoan : uint8_t { Off, Auto, On };
+
+[[nodiscard]] inline PrefillLoan prefillLoan(const char *set) {
+  if (!set) return PrefillLoan::Auto;
+  return std::string_view(set) == "1" ? PrefillLoan::On : PrefillLoan::Off;
+}
+
+// What to log of a loan refused for `refusal` (empty for one made): nothing
+// where none was asked for. Throws std::invalid_argument where it must be made.
+[[nodiscard]] inline std::string refusedPrefillLoan(PrefillLoan loan, const std::string &refusal) {
+  if (loan == PrefillLoan::Off || refusal.empty()) return {};
+  if (loan == PrefillLoan::On)
+    throw std::invalid_argument("SPLASH_LEND_PREFILL=1 cannot lend the prefill scratch: " + refusal);
+  return "The prefill scratch is not lent between prompts: " + refusal + ".";
 }
 
 // The chunks of a streamed size of `slots` slots, each of `planes`' bytes, in

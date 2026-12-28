@@ -599,6 +599,8 @@ struct ExpertStore::Impl {
   mutable std::mutex statsMutex;
   ExpertStoreStats published;
   bool released = false;
+  // Why the store cannot borrow (ExpertStore::loanRefusal).
+  std::string loanRefusal = "its expert store was loaded without loans";
   // Whether the loan chunks are live (ExpertStore::lend).
   std::atomic<bool> lent = false;
   // Per LoadUse, the round trips of the loads' host steps, which their
@@ -1420,22 +1422,28 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
   };
   const double capShare = shareOf(options.memoryBytes);
   const double floorShare = options.floorBytes ? shareOf(options.floorBytes) : 0.0;
-  if (options.loanBytes && options.floorBytes != options.memoryBytes)
-    throw std::invalid_argument("an expert store that borrows needs one size, its floor (--expert-memory SIZE)");
-  uint64_t streamedBlocks = 0;
-  for (const Impl::Size &size : impl.sizes) streamedBlocks += size.streams ? size.blocks : 0;
+  const auto planesOf = [](const Impl::Size &size) {
+    return ExpertSlotPlanes{size.layout[0].planes, size.layout[1].planes, size.layout[2].planes};
+  };
+  if (options.loanBytes) {
+    std::vector<BorrowingExpertSize> borrowing;
+    for (uint32_t index = 0; index < impl.sizes.size(); ++index)
+      if (const Impl::Size &size = impl.sizes[index]; size.streams)
+        borrowing.push_back({planesOf(size), static_cast<uint32_t>(slotsAt(index, capShare)), size.blocks});
+    ExpertLoanLayouts loans =
+        expertLoanLayouts(borrowing, options.floorBytes == options.memoryBytes, options.loanBytes,
+                          options.loanChunkBytes, std::min(largest, options.floorChunkBytes ? options.floorChunkBytes : largest));
+    impl.loanRefusal = std::move(loans.refusal);
+    auto layout = loans.sizes.begin();
+    for (Impl::Size &size : impl.sizes)
+      if (size.streams && layout != loans.sizes.end()) size.chunkLayout = *layout++;
+  }
   for (uint32_t index = 0; index < impl.sizes.size(); ++index) {
     Impl::Size &size = impl.sizes[index];
     size.slots = static_cast<uint32_t>(slotsAt(index, capShare));
     const uint32_t floorSlots = options.floorBytes ? static_cast<uint32_t>(slotsAt(index, floorShare)) : 0;
-    const ExpertSlotPlanes slotPlanes{size.layout[0].planes, size.layout[1].planes, size.layout[2].planes};
-    if (options.loanBytes && size.streams) {
-      // Each size borrows its blocks' share of the chunks.
-      const uint64_t loans = (options.loanBytes / options.loanChunkBytes * size.blocks + streamedBlocks / 2) / streamedBlocks;
-      size.chunkLayout = borrowingExpertChunkLayout(slotPlanes, size.slots, static_cast<uint32_t>(loans),
-                                                    options.loanChunkBytes, std::min(largest, options.floorChunkBytes ? options.floorChunkBytes : largest));
-      size.slots = size.chunkLayout.slots;
-    }
+    const ExpertSlotPlanes slotPlanes = planesOf(size);
+    if (size.chunkLayout.chunks) size.slots = size.chunkLayout.slots;
     for (size_t z = 0; z < 3; ++z) {
       const ProjectionLayout &projection = size.layout[z];
       size.load.projections[z] = {projection.format,
@@ -1472,7 +1480,7 @@ ExpertStore::ExpertStore(metal::MetalBackend &backend, StreamedBlocks streamed, 
     std::vector<metal::MetalBuffer> planes;
     uint32_t slices = 1;
     for (uint32_t chunk = 0; chunk < chunks.chunks; chunk += slices) {
-      const bool loan = options.loanBytes && size.streams && chunk >= chunks.floorChunks;
+      const bool loan = impl.loanRefusal.empty() && size.streams && chunk >= chunks.floorChunks;
       slices = chunk && !loan ? chunks.bufferChunks : 1;
       const uint64_t held = slices == 1 ? chunks.held(chunk) : uint64_t{slices} * chunks.chunkSlots;
       const uint64_t bytes = size.bytesOf(held);
@@ -1790,6 +1798,8 @@ uint64_t ExpertStore::borrow(std::span<const metal::MetalBuffer> regions) {
   std::lock_guard lock(impl_->mutex);
   Impl &impl = *impl_;
   if (impl.lent || impl.backend.commandInFlight()) throw std::logic_error("the expert store cannot borrow now");
+  // The elastic chunks of a store that does not are no loan's.
+  if (!impl.loanRefusal.empty()) return 0;
   std::vector<uint64_t> used(regions.size());
   uint64_t taken = 0;
   // The largest chunks first: what they leave of a region fits a smaller one.
@@ -1810,8 +1820,11 @@ uint64_t ExpertStore::borrow(std::span<const metal::MetalBuffer> regions) {
       used[region] += bytes;
       taken += bytes;
     }
+  if (!taken) impl.loanRefusal = "no part of it holds a chunk of experts";
   return taken;
 }
+
+const std::string &ExpertStore::loanRefusal() const noexcept { return impl_->loanRefusal; }
 
 void ExpertStore::lend() {
   std::lock_guard lock(impl_->mutex);

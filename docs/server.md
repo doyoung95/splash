@@ -971,6 +971,13 @@ off` loads every expert, as a SIZE that holds them all does.
   (`host_steps`: `pickup_ms`, `work_ms`, `resume_ms`); and the `failure` that
   stopped it.
 
+A store of `--expert-memory SIZE` also holds experts in the prompts' scratch
+memory while no prompt is under way, and gives it back before the next one.
+Where it cannot, the engine starts without and its log says why: no experts
+stream, the store's floor lies below its cap, it would take more than 48
+chunks, or the scratch holds none. `SPLASH_LEND_PREFILL=0` turns this off, and
+`SPLASH_LEND_PREFILL=1` makes a start that cannot do it fail.
+
 ### KV cache precision
 
 Select the target KV format when starting the server:

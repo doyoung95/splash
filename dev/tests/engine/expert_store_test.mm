@@ -1524,6 +1524,7 @@ int streamedLoans(MetalBackend &backend, const MoeShape &shape, const std::files
     ++failures;
   };
   ExpertStore store(backend, file.blocks, shape, options);
+  require(store.loanRefusal().empty(), "a store of one size does not borrow");
   std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
   for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
   const uint32_t floorChunks = streamed[0].chunks.liveChunks();
@@ -1632,8 +1633,17 @@ int streamedPool(MetalBackend &backend, const MoeShape &shape, const std::filesy
   ExpertStoreOptions options = storeOptions(arenaBytes(m, slots) + kSpareBytes, file.blocks, shape);
   options.floorBytes = fixed + arenaBytes(m, shape.experts);
   options.elasticChunkBytes = arenaBytes(m, slots / 8);
+  // Asked to borrow, a store above its floor starts as without it: it takes
+  // none of the memory it is offered, which would hold its elastic chunks.
+  options.loanBytes = 4 * options.elasticChunkBytes;
+  options.loanChunkBytes = options.elasticChunkBytes;
   ExpertStore store(backend, file.blocks, shape, options);
+  const MetalBuffer offered = backend.allocateBuffer(arenaBytes(m, slots), splash::metal::BufferStorage::Shared, "offered");
+  require(store.loanRefusal().find("needs one size") != std::string::npos && !store.borrow(std::array{offered}),
+          "an elastic store borrows");
   growToCap(store);
+  store.lend();
+  require(!store.lent(), "an elastic store lends its own chunks");
   std::array<BlockMoeWeights, 2> streamed{m.weights, m.weights};
   for (uint32_t block = 0; block < 2; ++block) store.bind(block, streamed[block]);
   splash::model::ExpertStorePool pool(store);

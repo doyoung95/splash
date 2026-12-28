@@ -866,6 +866,7 @@ struct Runtime::Impl {
       decodeArena->writeConstants();
       targetModel->writeScratchConstants();
     }, [this] { reclaimPrefill(); });
+    std::string refusal = "no experts stream";
     if (ExpertStore *store = model.expertStore()) {
       std::vector<MetalBuffer> idle;
       for (const MetalBuffer &buffer :
@@ -873,7 +874,12 @@ struct Runtime::Impl {
         if (buffer) idle.push_back(buffer);
       if (const uint64_t bytes = store->borrow(idle))
         logLine("The expert store borrows ", bytes >> 20, " MiB of the prefill scratch between prompts.");
+      refusal = store->loanRefusal();
     }
+    // The one place that settles a loan that cannot be made.
+    if (const std::string line = refusedPrefillLoan(prefillLoan(std::getenv("SPLASH_LEND_PREFILL")), refusal);
+        !line.empty())
+      logLine(line);
     constexpr uint64_t tableBytes = uint64_t{kMaximumPageTableEntries} * sizeof(SplashKvPage);
     for (uint32_t lane = 0; lane < geometry.target.lanes; ++lane) {
       const MetalBuffer tables = decodeArena->get(lane, DecodeTensor::PageTable);
