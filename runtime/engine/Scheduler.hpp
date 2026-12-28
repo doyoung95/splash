@@ -425,6 +425,8 @@ public:
   void abandoned(const PassProgress &command, bool superseded);
 
   [[nodiscard]] Phase phase(uint64_t requestId) const;
+  // Whether a request past the queue still has prompt rows to run.
+  [[nodiscard]] bool promptsUnderWay() const;
   // The priority it is scheduled at: its own, or higher while it starves
   // (promoteStarved).
   [[nodiscard]] RequestPriority priority(uint64_t requestId) const;

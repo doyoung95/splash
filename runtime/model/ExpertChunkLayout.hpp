@@ -24,8 +24,11 @@
 #include <array>
 #include <cstdint>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace splash::model {
 
@@ -35,6 +38,8 @@ inline constexpr double kExpertFloorShare = 0.85;
 // About the most bytes an elastic chunk takes by default, unless the size
 // needs larger ones to fit the expert kernels' table (MOE_EXPERT_MAX_CHUNKS).
 inline constexpr uint64_t kExpertElasticChunkBytes = 1ULL << 30;
+// About a borrowed chunk's (ExpertStoreOptions::loanBytes).
+inline constexpr uint64_t kExpertLoanChunkBytes = 88ULL << 20;
 
 // A slot's bytes of each plane of a size's experts: gate's, up's and down's
 // plane0, plane1 and meta, each plane in a region of its own in a chunk.
@@ -55,6 +60,9 @@ struct ExpertChunkLayout final {
   uint32_t chunkSlots = 0;
   uint32_t chunks = 0;
   uint32_t floorChunks = 1;
+  // The floor's chunks one buffer holds after the first
+  // (borrowingExpertChunkLayout).
+  uint32_t bufferChunks = 1;
 
   // The first slot of chunk `chunk` (at most `chunks`), which is the slots
   // of the chunks before it: `slots` past the last.
@@ -133,6 +141,80 @@ struct ExpertSlotGroup final {
 }
 
 } // namespace detail
+
+// The layout of a streamed size that borrows (ExpertStoreOptions::loanBytes):
+// a floor of `floor` slots and `loans` chunks of about `chunkBytes` after it,
+// which lie in memory another owner lends. Every chunk after the first has
+// the same slots, so the floor counts in chunks of them too, but its buffers
+// stay about `bufferBytes`: each holds bufferChunks of its chunks as slices,
+// since a command pays for the buffers it makes resident, not for the
+// chunks. Throws std::invalid_argument past MOE_EXPERT_MAX_CHUNKS.
+[[nodiscard]] inline ExpertChunkLayout borrowingExpertChunkLayout(const ExpertSlotPlanes &planes, uint32_t floor,
+                                                                  uint32_t loans, uint64_t chunkBytes,
+                                                                  uint64_t bufferBytes) {
+  const detail::ExpertSlotGroup group = detail::expertSlotGroup(planes);
+  const uint64_t chunkSlots = std::max<uint64_t>(chunkBytes / group.bytes, 1) * group.slots;
+  const uint64_t slices = std::max<uint64_t>(bufferBytes / group.bytes * group.slots / chunkSlots, 1);
+  if (!floor) throw std::invalid_argument("invalid streamed expert size");
+  const uint64_t after = (floor - 1) / (slices * chunkSlots);
+  const uint64_t floorChunks = 1 + after * slices, slots = floor + loans * chunkSlots;
+  if (floorChunks + loans > MOE_EXPERT_MAX_CHUNKS) throw detail::tooManyExpertChunks(static_cast<uint32_t>(slots));
+  return {static_cast<uint32_t>(slots), static_cast<uint32_t>(floor - after * slices * chunkSlots),
+          static_cast<uint32_t>(chunkSlots), static_cast<uint32_t>(floorChunks + loans),
+          static_cast<uint32_t>(floorChunks), static_cast<uint32_t>(slices)};
+}
+
+// A streamed size that would borrow: a slot's planes, its floor's slots and
+// its blocks.
+struct BorrowingExpertSize final {
+  ExpertSlotPlanes planes{};
+  uint32_t floor = 0;
+  uint32_t blocks = 0;
+};
+
+// The layouts of a store's streamed sizes as they borrow, each its blocks'
+// share of `loanBytes`; or none, and why they cannot.
+struct ExpertLoanLayouts final {
+  std::vector<ExpertChunkLayout> sizes;
+  std::string refusal;
+};
+
+[[nodiscard]] inline ExpertLoanLayouts expertLoanLayouts(std::span<const BorrowingExpertSize> sizes, bool oneSize,
+                                                         uint64_t loanBytes, uint64_t chunkBytes,
+                                                         uint64_t bufferBytes) {
+  if (!oneSize) return {{}, "an expert store that borrows needs one size, its floor (--expert-memory SIZE)"};
+  uint64_t blocks = 0;
+  for (const BorrowingExpertSize &size : sizes) blocks += size.blocks;
+  ExpertLoanLayouts result;
+  try {
+    for (const BorrowingExpertSize &size : sizes)
+      result.sizes.push_back(borrowingExpertChunkLayout(
+          size.planes, size.floor, static_cast<uint32_t>((loanBytes / chunkBytes * size.blocks + blocks / 2) / blocks),
+          chunkBytes, bufferBytes));
+  } catch (const std::invalid_argument &error) {
+    return {{}, error.what()};
+  }
+  return result;
+}
+
+// SPLASH_LEND_PREFILL: whether the expert store borrows the prefill scratch
+// between prompts. Unset, where it can; 1, or the engine does not start; any
+// other value, never.
+enum class PrefillLoan : uint8_t { Off, Auto, On };
+
+[[nodiscard]] inline PrefillLoan prefillLoan(const char *set) {
+  if (!set) return PrefillLoan::Auto;
+  return std::string_view(set) == "1" ? PrefillLoan::On : PrefillLoan::Off;
+}
+
+// What to log of a loan refused for `refusal` (empty for one made): nothing
+// where none was asked for. Throws std::invalid_argument where it must be made.
+[[nodiscard]] inline std::string refusedPrefillLoan(PrefillLoan loan, const std::string &refusal) {
+  if (loan == PrefillLoan::Off || refusal.empty()) return {};
+  if (loan == PrefillLoan::On)
+    throw std::invalid_argument("SPLASH_LEND_PREFILL=1 cannot lend the prefill scratch: " + refusal);
+  return "The prefill scratch is not lent between prompts: " + refusal + ".";
+}
 
 // The chunks of a streamed size of `slots` slots, each of `planes`' bytes, in
 // buffers of at most `largest` bytes. The floor is `floor` slots, or

@@ -1142,6 +1142,22 @@ void testYarnRuntime(const char *metallibPath) {
             require(std::memcmp(arena.get(model::PrefillTensor::TargetInverseFrequencies).contents(),
                                 expected.data(), sizeof(expected)) == 0,
                     "the prefill arena does not hold YaRN's frequencies");
+            // What the expert store writes there between prompts leaves the
+            // tables decode reads and both of a reply's loans alone.
+            const uint64_t loan = 1 << 16;
+            const metal::MetalBuffer lent = arena.betweenPrompts(context.backend, loan);
+            const std::array loans{arena.borrowTarget(context.backend, loan, 0),
+                                   arena.borrowTarget(context.backend, loan, 1)};
+            require(lent && loans[0] && loans[1], "the prefill arena lends nothing between prompts");
+            for (const metal::MetalBuffer &view : loans) std::memset(view.contents(), 0x5a, loan);
+            std::memset(lent.contents(), 0xff, lent.sizeBytes());
+            for (const metal::MetalBuffer &view : loans)
+              require(std::ranges::all_of(std::span(static_cast<const uint8_t *>(view.contents()), loan),
+                                          [](uint8_t byte) { return byte == 0x5a; }),
+                      "the memory lent between prompts covers a reply's loan");
+            require(std::memcmp(arena.get(model::PrefillTensor::TargetInverseFrequencies).contents(),
+                                expected.data(), sizeof(expected)) == 0,
+                    "the memory lent between prompts covers the RoPE tables");
           })),
           "the YaRN prefill arena was refused");
   require(static_cast<bool>(admit(budget.sharedPrefillBytes + budget.sharedDecodeBytes,

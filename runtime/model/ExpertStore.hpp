@@ -179,6 +179,13 @@ struct ExpertStoreOptions final {
   // Retain demand reads for small decode steps as reclaimable system file
   // pages outside memoryBytes. No speculative reads or prefill populate it.
   bool fileCache = false;
+  // Above zero, about the most memory the store borrows between prompts
+  // (borrow, lend), in chunks of about loanChunkBytes beside memoryBytes. A
+  // store that cannot (expertLoanLayouts) is laid out as without it
+  // (loanRefusal). The lender's owner counts that memory; the store counts
+  // none of it.
+  uint64_t loanBytes = 0;
+  uint64_t loanChunkBytes = kExpertLoanChunkBytes;
 };
 
 class ExpertStore final : public ops::MoeExpertStream, public WeightMemory {
@@ -250,6 +257,26 @@ public:
   // in flight and after a failed load the store stays as it is. Each chunk
   // it takes back logs a line.
   [[nodiscard]] metal::AllocationResult growTowardCap(const metal::AllocationAdmission &admit);
+  // The memory the store may hold experts in between lend() and reclaim(),
+  // which its owner keeps allocated and uses itself the rest of the time:
+  // each loan chunk lies in the first of `regions` with room. Once, while no
+  // command is in flight. Returns the bytes the chunks take.
+  uint64_t borrow(std::span<const metal::MetalBuffer> regions);
+  // Why borrow() takes nothing; empty for a store that borrows.
+  [[nodiscard]] const std::string &loanRefusal() const noexcept;
+  // The borrowed chunks are the store's until reclaim(), their slots free.
+  // Does nothing without any, while lent or released, while a command is in
+  // flight and after a failed load.
+  void lend();
+  // Gives the borrowed chunks back to their owner, as releaseToFloor() gives
+  // memory back: the experts used last move below them, and no table names
+  // them once it returns. Returns whether they were lent, when the owner
+  // finds its memory overwritten. Throws while a command is in flight or
+  // after a failed load, when the owner may not write there.
+  bool reclaim();
+  [[nodiscard]] bool lent() const noexcept;
+  // Whether reclaim() has chunks to give back and would not throw.
+  [[nodiscard]] bool mayReclaim() const;
   // The bytes a store of these blocks allocates besides its chunks: its
   // staging, slot tables, jobs and a cycle's load's prediction buffers.
   [[nodiscard]] static uint64_t fixedBytes(const StreamedBlocks &blocks, ops::MoeShape shape);

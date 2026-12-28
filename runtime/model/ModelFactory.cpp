@@ -115,7 +115,12 @@ TargetWeights loadTarget(metal::MetalBackend &backend, WeightImages &images, con
                                    .expertKeep = options.expertKeep,
                                    .readers = options.readers,
                                    .floorChunkBytes = apple7or8 ? kExpertElasticChunkBytes : 0,
-                                   .fileCache = options.expertFileCache};
+                                   .fileCache = options.expertFileCache,
+                                   // The store borrows the prefill scratch
+                                   // between prompts (Runtime::reclaimPrefill).
+                                   .loanBytes = prefillLoan(std::getenv("SPLASH_LEND_PREFILL")) == PrefillLoan::Off
+                                                    ? 0
+                                                    : 900ULL << 20};
   TargetWeights target = std::visit(
       [&](const auto &layout) -> TargetWeights {
         const std::filesystem::path directory = root / "target";

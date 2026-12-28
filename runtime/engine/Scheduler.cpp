@@ -1130,6 +1130,13 @@ void Scheduler::dropStaleDecodeDebt() noexcept {
 
 Phase Scheduler::phase(uint64_t id) const { return get(id).phase; }
 
+bool Scheduler::promptsUnderWay() const {
+  return std::ranges::any_of(requests_, [](const auto &entry) {
+    const Phase phase = entry.second.phase;
+    return phase == Phase::WaitingResources || phase == Phase::WaitingPrefix || phase == Phase::Prefill;
+  });
+}
+
 RequestPriority Scheduler::priority(uint64_t id) const { return get(id).spec.priority; }
 
 DecodeStage Scheduler::decodeStage(uint64_t id) const { return get(id).decodeStage; }

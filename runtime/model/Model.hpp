@@ -423,6 +423,9 @@ struct BatchPlan final {
   // none waiting, none, and the cycle takes the rows its costs choose: a
   // prefill of another priority runs before the cycle or after it.
   double cycleBoundMilliseconds = std::numeric_limits<double>::infinity();
+  // Whether a request's prompt is under way beside a decode command: the
+  // model's prefill memory may hold its rows between commands.
+  bool promptsUnderWay = true;
 
   [[nodiscard]] bool empty() const noexcept { return items.empty(); }
   [[nodiscard]] uint32_t width() const noexcept {

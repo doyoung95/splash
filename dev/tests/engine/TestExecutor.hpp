@@ -283,6 +283,7 @@ public:
     Request &entry = requests.at(id);
     if (!entry.resident)
       throw std::logic_error("request is already suspended");
+    promptsUnderWay.erase(id);
     pageTables.erase(id);
     spilledReadFloors.erase(id);
     historyStaging.erase(id);
@@ -552,6 +553,20 @@ public:
                         item.logicalPosition + item.tokenCount;
       if (!reserved)
         throw std::logic_error("a lane reads spilled K/V without memory reserved for its reads");
+    }
+    // The prefill memory is lent to a decode command only while no prompt's
+    // rows lie in it between commands (BatchPlan::promptsUnderWay).
+    if (plan.kind == WorkKind::Prefill)
+      for (const ModelBatchItem &item : items) {
+        const bool ends = plan.pass + 1 == plan.passes &&
+                          item.logicalPosition + item.tokenCount >= prompts.at(item.requestId).size();
+        if (ends) promptsUnderWay.erase(item.requestId);
+        else promptsUnderWay.insert(item.requestId);
+      }
+    else if (!plan.promptsUnderWay) {
+      ++lendingDecodes;
+      if (!promptsUnderWay.empty())
+        throw std::logic_error("a decode command takes the prefill memory of a prompt under way");
     }
     std::unique_ptr<ModelBatchTicket> ticket;
     const auto constrained = [&](const ModelBatchItem &item) { return requests.at(item.requestId).constrained; };
@@ -824,6 +839,7 @@ public:
         laneReleased();
     }
     requests.erase(id);
+    promptsUnderWay.erase(id);
     pageTables.erase(id);
     spilledReadFloors.erase(id);
     historyStaging.erase(id);
@@ -904,6 +920,10 @@ public:
     uint32_t anchorLimit = 0;
   };
   std::unordered_map<uint64_t, Request> requests;
+  // The requests whose prompt has begun and not ended, and the decode commands
+  // that may take the prefill memory.
+  std::unordered_set<uint64_t> promptsUnderWay;
+  uint64_t lendingDecodes = 0;
   // The page list each request's last item named, at its revision.
   struct PageTableShadow {
     uint64_t revision = 0;

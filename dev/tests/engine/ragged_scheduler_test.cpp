@@ -640,9 +640,12 @@ void testAUnitsWaitLastsOneUnitsTime() {
     DenseSim sim(0.5);
     sim.lane(1, 0, 2'048);
     sim.now = 5'000.0;
+    require(sim.scheduler.promptsUnderWay(), "a prompt that has not run is not under way");
     completePrefill(sim, sim.plan(), {.wallMilliseconds = 5'000.0});
     require(sim.scheduler.phase(1) == Phase::Decode, "the prompt did not end in its command");
+    require(!sim.scheduler.promptsUnderWay(), "a prompt is under way beside a decoder alone");
     sim.lane(2, 0, 20'000);
+    require(sim.scheduler.promptsUnderWay(), "a second request's prompt is not under way beside a decoder");
     sim.excluded = sim.landing = {1};
     require(!sim.next() && sim.scheduler.waitsUntil(sim.in()) == 5'000.0 + kGap,
             "the next prompt's first unit waits as long as the whole command that ended the decoder's prompt took");

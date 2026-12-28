@@ -22,6 +22,7 @@
 #include "model/ExpertChunkLayout.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -29,6 +30,7 @@
 #include <utility>
 
 using splash::model::alignWeightOffset;
+using splash::model::borrowingExpertChunkLayout;
 using splash::model::ExpertChunkLayout;
 using splash::model::ExpertSlotPlanes;
 using splash::model::kExpertElasticChunkBytes;
@@ -389,6 +391,62 @@ void floorChunkCap() {
   }
 }
 
+// A borrowing size's floor keeps every slot asked for, its chunks past the
+// first and its loans one size of whole regions, its buffers under their cap.
+void borrowedChunks() {
+  for (const auto &[planes, name] : kLayouts)
+    for (const uint32_t floor : {257u, 1000u, 2101u})
+      for (const uint32_t loans : {0u, 1u, 8u}) {
+        const std::string what = std::string(name) + ", a floor of " + std::to_string(floor);
+        const uint64_t chunk = chunkBytes(planes, 72), buffer = chunkBytes(planes, 800);
+        const ExpertChunkLayout layout = borrowingExpertChunkLayout(planes, floor, loans, chunk, buffer);
+        require(layout.first(layout.floorChunks) == floor, what + ": the floor's chunks do not end at it");
+        require(layout.slots == floor + uint64_t{loans} * layout.chunkSlots &&
+                    layout.chunks == layout.floorChunks + loans,
+                what + ": the loans' slots do not follow the floor's");
+        require(layout.chunkSlots % alignedSlotsOf(planes) == 0, what + ": a slice does not start on a region");
+        require((layout.floorChunks - 1) % layout.bufferChunks == 0 && layout.floorSlots &&
+                    layout.floorSlots <= layout.bufferChunks * layout.chunkSlots &&
+                    chunkBytes(planes, layout.bufferChunks * layout.chunkSlots) <= buffer,
+                what + ": a floor buffer is not whole chunks under its cap");
+      }
+  rejects([] { static_cast<void>(borrowingExpertChunkLayout(kWhole, 4000, 8, chunkBytes(kWhole, 72), chunkBytes(kWhole, 800))); },
+          "expert slots takes more than", "a borrowing size past the chunk limit is taken");
+}
+
+// A loan is made wherever the store can borrow. Where it cannot, a default
+// start goes on without it and says why, one that asks for it fails with the
+// same reason, and one that turns it off says nothing.
+void loansByDefault() {
+  using splash::model::PrefillLoan;
+  using splash::model::prefillLoan;
+  using splash::model::refusedPrefillLoan;
+  require(prefillLoan(nullptr) == PrefillLoan::Auto && prefillLoan("1") == PrefillLoan::On &&
+              prefillLoan("0") == PrefillLoan::Off && prefillLoan("") == PrefillLoan::Off,
+          "SPLASH_LEND_PREFILL is misread");
+  const uint64_t chunk = chunkBytes(kWhole, 72), buffer = chunkBytes(kWhole, 800);
+  const auto loans = [&](uint32_t floor, bool oneSize) {
+    const std::array<splash::model::BorrowingExpertSize, 2> sizes{{{kWhole, floor, 30}, {kEighths, 1000, 10}}};
+    return splash::model::expertLoanLayouts(sizes, oneSize, 8 * chunk, chunk, buffer);
+  };
+  const auto made = loans(1000, true);
+  require(made.refusal.empty() && made.sizes.size() == 2 && made.sizes[0].chunks == made.sizes[0].floorChunks + 6 &&
+              made.sizes[1].chunks == made.sizes[1].floorChunks + 2,
+          "a store of one size does not borrow each size's share");
+  for (const PrefillLoan loan : {PrefillLoan::Off, PrefillLoan::Auto, PrefillLoan::On})
+    require(refusedPrefillLoan(loan, made.refusal).empty(), "a loan that is made is refused");
+  for (const auto &[refusal, reason] :
+       {std::pair{loans(1000, false).refusal, "needs one size"}, std::pair{loans(4000, true).refusal, "takes more than 48"},
+        std::pair{std::string("no experts stream"), "no experts stream"}}) {
+    require(refusedPrefillLoan(PrefillLoan::Auto, refusal).find(reason) != std::string::npos,
+            std::string("a default start does not say: ") + reason);
+    require(refusedPrefillLoan(PrefillLoan::Off, refusal).empty(), "a loan turned off is reported");
+    rejects([&] { static_cast<void>(refusedPrefillLoan(PrefillLoan::On, refusal)); }, reason,
+            std::string("a loan asked for is dropped: ") + reason);
+  }
+  require(loans(1000, false).sizes.empty() && loans(4000, true).sizes.empty(), "a refused store is laid out to borrow");
+}
+
 void oneBlockSizes() {
   for (const auto &[planes, name] : kLayouts)
     for (const uint32_t slots : {3u, 259u, 512u}) {
@@ -416,6 +474,8 @@ int main() {
     tooManyChunks();
     floorChunkCap();
     oneBlockSizes();
+    borrowedChunks();
+    loansByDefault();
   } catch (const std::exception &error) {
     std::cerr << "expert_chunk_layout_test: FAIL: " << error.what() << '\n';
     return 1;
